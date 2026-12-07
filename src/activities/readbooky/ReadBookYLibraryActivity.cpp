@@ -71,7 +71,7 @@ void ReadBookYLibraryActivity::rebuildRowItems() {
 
     std::string sub = b.author;
     if (!b.journeyName.empty() && b.journeyName != b.title) {
-      if (!sub.empty()) sub += " · ";
+      if (!sub.empty()) sub += " - ";
       sub += b.journeyName;
     }
     if (b.downloaded) {

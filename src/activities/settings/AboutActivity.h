@@ -12,8 +12,13 @@ class AboutActivity final : public UiListActivity {
  public:
   explicit AboutActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
 
-  // The Picco adds a panel row and the EEGO A4 a UID row.
+  // The Picco adds a panel row, the EEGO A4 a UID row, and ReadBooky adds
+  // a separate CrossPoint Base version row alongside ReadBooky Firmware.
+#ifdef ENABLE_READBOOKY
+  static constexpr int ITEM_COUNT = 15 + FREEINK_DEVICE_PICCO + FREEINK_DEVICE_EEGO_A4;
+#else
   static constexpr int ITEM_COUNT = 14 + FREEINK_DEVICE_PICCO + FREEINK_DEVICE_EEGO_A4;
+#endif
 
   void onEnter() override;
 

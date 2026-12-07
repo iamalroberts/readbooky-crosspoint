@@ -236,6 +236,21 @@ size_t ReadBookYOutbox::pendingCount() const {
   return cachedPendingCount_;
 }
 
+size_t ReadBookYOutbox::importantPendingCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<ReadBookYOutboxOp> pending;
+  if (!loadFileLocked(OUTBOX_WAL_PATH, pending)) return 0;
+  cachedPendingCount_ = pending.size();
+  countsLoaded_ = true;
+  size_t important = 0;
+  for (const auto& op : pending) {
+    if (op.type != "update_progress") {
+      ++important;
+    }
+  }
+  return important;
+}
+
 size_t ReadBookYOutbox::rejectedCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!countsLoaded_) {

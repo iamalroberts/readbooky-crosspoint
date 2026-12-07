@@ -32,6 +32,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
     DELETE_CACHE,
     DICTIONARY,
 #ifdef ENABLE_READBOOKY
+    READBOOKY_NOTEBOOK,
     READBOOKY_ASK_PAGE,
     READBOOKY_PAGE_HISTORY,
     READBOOKY_SYNC_NOW,
@@ -73,7 +74,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // are set once in the constructor (buildMenuRowItems()); buildScreen()
   // only refreshes rows whose values reflect live state.
 #ifdef ENABLE_READBOOKY
-  static constexpr size_t MAX_MENU_ITEMS = 22;
+  static constexpr size_t MAX_MENU_ITEMS = 23;
 #else
   static constexpr size_t MAX_MENU_ITEMS = 19;
 #endif

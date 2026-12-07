@@ -1862,61 +1862,96 @@ std::vector<std::string> GfxRenderer::wrappedText(const int fontId, const char* 
 
   if (!text || maxWidth <= 0 || maxLines <= 0) return lines;
 
-  std::string remaining = text;
-  std::string currentLine;
-
-  while (!remaining.empty()) {
-    if (static_cast<int>(lines.size()) == maxLines - 1) {
-      // Last available line: combine any word already started on this line with
-      // the rest of the text, then let truncatedText fit it with an ellipsis.
-      std::string lastContent = currentLine.empty() ? remaining : currentLine + " " + remaining;
-      lines.push_back(truncatedText(fontId, lastContent.c_str(), maxWidth, style));
-      return lines;
-    }
-
-    // Find next word
-    size_t spacePos = remaining.find(' ');
-    std::string word;
-
-    if (spacePos == std::string::npos) {
-      word = remaining;
-      remaining.clear();
-    } else {
-      word = remaining.substr(0, spacePos);
-      remaining.erase(0, spacePos + 1);
-    }
-
-    std::string testLine = currentLine.empty() ? word : currentLine + " " + word;
-
-    if (getTextWidth(fontId, testLine.c_str(), style) <= maxWidth) {
-      currentLine = testLine;
-    } else if (!currentLine.empty()) {
-      lines.push_back(currentLine);
-      currentLine.clear();
-      // Requeue the word instead of deciding its fate here: the loop top then
-      // applies the last-line ellipsis or the overlong split with the correct
-      // remaining line budget.
-      remaining = remaining.empty() ? word : word + " " + remaining;
-    } else {
-      // Single word wider than the line — a no-space filename or a CJK run,
-      // which has no space boundaries at all. Hard-split at the widest UTF-8
-      // prefix that fits (never below one codepoint, so the loop advances) and
-      // requeue the rest to keep wrapping.
-      size_t fit = 0;
-      while (fit < word.size()) {
-        size_t next = fit + 1;
-        while (next < word.size() && (static_cast<unsigned char>(word[next]) & 0xC0) == 0x80) next++;
-        if (fit > 0 && getTextWidth(fontId, word.substr(0, next).c_str(), style) > maxWidth) break;
-        fit = next;
+  // Split explicit '\n' hard breaks first (stripping '\r') so control chars
+  // never leak into drawText() as missing-glyph replacement boxes.
+  std::vector<std::string> paragraphs;
+  {
+    std::string cur;
+    for (const char* p = text; *p != '\0'; ++p) {
+      if (*p == '\r') continue;
+      if (*p == '\n') {
+        paragraphs.push_back(std::move(cur));
+        cur.clear();
+      } else {
+        cur.push_back(*p);
       }
-      lines.push_back(word.substr(0, fit));
-      const std::string rest = word.substr(fit);
-      if (!rest.empty()) remaining = remaining.empty() ? rest : rest + " " + remaining;
     }
+    paragraphs.push_back(std::move(cur));
   }
 
-  if (!currentLine.empty() && static_cast<int>(lines.size()) < maxLines) {
-    lines.push_back(currentLine);
+  for (size_t paraIdx = 0; paraIdx < paragraphs.size() && static_cast<int>(lines.size()) < maxLines; ++paraIdx) {
+    std::string remaining = paragraphs[paraIdx];
+    const bool hasMoreParagraphs = (paraIdx + 1 < paragraphs.size());
+
+    if (remaining.empty()) {
+      // Preserve intentional blank lines (e.g. "\n\n") unless at the very last line.
+      if (static_cast<int>(lines.size()) < maxLines - 1) {
+        lines.emplace_back();
+      }
+      continue;
+    }
+
+    std::string currentLine;
+    while (!remaining.empty()) {
+      if (static_cast<int>(lines.size()) == maxLines - 1) {
+        // Last available line: combine any word already started on this line with
+        // the rest of the text, then let truncatedText fit it with an ellipsis.
+        std::string lastContent = currentLine.empty() ? remaining : currentLine + " " + remaining;
+        if (hasMoreParagraphs) {
+          for (size_t k = paraIdx + 1; k < paragraphs.size(); ++k) {
+            if (!paragraphs[k].empty()) {
+              lastContent += " " + paragraphs[k];
+            }
+          }
+        }
+        lines.push_back(truncatedText(fontId, lastContent.c_str(), maxWidth, style));
+        return lines;
+      }
+
+      // Find next word
+      size_t spacePos = remaining.find(' ');
+      std::string word;
+
+      if (spacePos == std::string::npos) {
+        word = remaining;
+        remaining.clear();
+      } else {
+        word = remaining.substr(0, spacePos);
+        remaining.erase(0, spacePos + 1);
+      }
+
+      std::string testLine = currentLine.empty() ? word : currentLine + " " + word;
+
+      if (getTextWidth(fontId, testLine.c_str(), style) <= maxWidth) {
+        currentLine = testLine;
+      } else if (!currentLine.empty()) {
+        lines.push_back(currentLine);
+        currentLine.clear();
+        // Requeue the word instead of deciding its fate here: the loop top then
+        // applies the last-line ellipsis or the overlong split with the correct
+        // remaining line budget.
+        remaining = remaining.empty() ? word : word + " " + remaining;
+      } else {
+        // Single word wider than the line — a no-space filename or a CJK run,
+        // which has no space boundaries at all. Hard-split at the widest UTF-8
+        // prefix that fits (never below one codepoint, so the loop advances) and
+        // requeue the rest to keep wrapping.
+        size_t fit = 0;
+        while (fit < word.size()) {
+          size_t next = fit + 1;
+          while (next < word.size() && (static_cast<unsigned char>(word[next]) & 0xC0) == 0x80) next++;
+          if (fit > 0 && getTextWidth(fontId, word.substr(0, next).c_str(), style) > maxWidth) break;
+          fit = next;
+        }
+        lines.push_back(word.substr(0, fit));
+        const std::string rest = word.substr(fit);
+        if (!rest.empty()) remaining = remaining.empty() ? rest : rest + " " + remaining;
+      }
+    }
+
+    if (!currentLine.empty() && static_cast<int>(lines.size()) < maxLines) {
+      lines.push_back(currentLine);
+    }
   }
 
   return lines;

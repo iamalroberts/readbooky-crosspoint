@@ -102,7 +102,7 @@ void ReadBookYPageHistoryActivity::rebuildRows() {
       rowSubtitles_[r] = "Page is preparing your answer";
     } else if (it.status == "queued_offline") {
       rowValues_[r] = "Offline";
-      rowSubtitles_[r] = "Frozen boundary · Will send on Wi-Fi";
+      rowSubtitles_[r] = "Frozen boundary - Will send on Wi-Fi";
     } else {
       rowValues_[r] = "Failed";
       rowSubtitles_[r] = it.errorMessage.empty() ? "Tap to retry" : it.errorMessage;

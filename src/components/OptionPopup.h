@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -178,14 +179,62 @@ class OptionPopup {
     // three font ids, so rebuilding it here is trivially cheap and always
     // tracks the live orientation and uiScale fonts; a target held across
     // show() would stale-bind both after a rotation or scale change.
-    fui::GfxRendererTarget target = makeUiTarget(renderer);
-    const fui::ThemeTokens& theme = refreshSharedUiThemeTokens(target);
+    fui::GfxRendererTarget baseTarget = makeUiTarget(renderer);
+    const fui::ThemeTokens& theme = refreshSharedUiThemeTokens(baseTarget);
     // Frame stores a const DeviceContext&; keep it in a local that outlives
     // the frame (a deviceContext() temporary would dangle).
-    const fui::DeviceContext device = target.deviceContext();
+    const fui::DeviceContext device = baseTarget.deviceContext();
     // Routing happens on the loop task against the member buffer; the frame
     // itself never dispatches, so it gets an empty snapshot.
     const fui::InputSnapshot noInput{};
+
+    // GfxRendererTarget::text() delegates to GfxRenderer::wrappedText() and has
+    // a single-line fast path that does not split on '\n', so raw '\n' (0x0A)
+    // bytes in OptionDialogProps::message render as missing-glyph replacement
+    // boxes even though optionDialogHeight() splits on '\n' via layoutText().
+    // Route multi-line strings with '\n' through fui::layoutText() so rendered
+    // lines match optionDialogHeight() exactly and '\n' never reaches drawText().
+    struct NewlineAwareTarget final : public fui::DrawTarget {
+      fui::GfxRendererTarget& inner;
+      explicit NewlineAwareTarget(fui::GfxRendererTarget& t) : inner(t) {}
+      fui::Rect clipRect() const override { return inner.clipRect(); }
+      bool setClipRect(fui::Rect r) override { return inner.setClipRect(r); }
+      fui::Size measureText(fui::FontId font, const char* s, fui::TextStyle st) const override {
+        return inner.measureText(font, s, st);
+      }
+      int16_t lineHeight(fui::FontId font) const override { return inner.lineHeight(font); }
+      fui::Rect inkBounds(fui::FontId font, const char* s, fui::TextStyle st) const override {
+        return inner.inkBounds(font, s, st);
+      }
+      void fill(fui::Rect r, fui::Paint p, uint8_t rad = 0, uint8_t c = fui::CornersAll) override {
+        inner.fill(r, p, rad, c);
+      }
+      void stroke(fui::Rect r, fui::Paint p, uint8_t w, uint8_t rad = 0, uint8_t c = fui::CornersAll) override {
+        inner.stroke(r, p, w, rad, c);
+      }
+      void line(fui::Point a, fui::Point b, uint8_t w, fui::Paint p) override { inner.line(a, b, w, p); }
+      void triangle(fui::Point a, fui::Point b, fui::Point c, fui::Paint p) override { inner.triangle(a, b, c, p); }
+      void bitmap(fui::Rect r, fui::BitmapRef bm, fui::BitmapMode m,
+                  fui::Paint fg = fui::Paint::solid(fui::Color::Black),
+                  fui::Rotation rot = fui::Rotation::None) override {
+        inner.bitmap(r, bm, m, fg, rot);
+      }
+      void text(fui::Rect rect, const char* str, fui::TextStyle style) override {
+        if (str && style.maxLines > 1 && strchr(str, '\n') != nullptr) {
+          fui::TextStyle lineStyle = style;
+          lineStyle.align = fui::TextAlign::Left;
+          lineStyle.maxLines = 1;
+          fui::layoutText(inner, rect, str, style, [&](const char* line, const fui::Rect r) {
+            if (line && line[0] != '\0') {
+              inner.text(r, line, lineStyle);
+            }
+          });
+          return;
+        }
+        inner.text(rect, str, style);
+      }
+    };
+    NewlineAwareTarget target(baseTarget);
 
     // Builds into the generation handleInput()'s routePublished()/
     // publishedData() aren't currently reading, so the loop task never sees
@@ -215,7 +264,7 @@ class OptionPopup {
       props.message = message.c_str();
       props.messageText.font = fui::GfxRendererTarget::FONT_BODY;
       props.messageText.align = fui::TextAlign::Center;
-      props.messageText.maxLines = 6;
+      props.messageText.maxLines = 8;
     }
     props.options = options;
     props.optionCount = count;

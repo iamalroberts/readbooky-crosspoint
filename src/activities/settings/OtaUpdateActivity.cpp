@@ -1,3 +1,5 @@
+#ifndef ENABLE_READBOOKY
+
 #include "OtaUpdateActivity.h"
 
 #include <GfxRenderer.h>
@@ -242,3 +244,5 @@ void OtaUpdateActivity::loop() {
     ESP.restart();
   }
 }
+
+#endif  // !ENABLE_READBOOKY

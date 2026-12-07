@@ -13,7 +13,9 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -23,9 +25,13 @@
 #include "ReadBookYAuth.h"
 #include "ReadBookYClient.h"
 #include "ReadBookYConfig.h"
+#include "ReadBookYJsonAlloc.h"
+#include "ReadBookYOta.h"
 #include "ReadBookYOutbox.h"
 #include "ReadBookYPage.h"
 #include "ReadBookYStorage.h"
+#include "util/Dictionary.h"
+#include "util/DictionaryRegistry.h"
 
 namespace readbooky {
 
@@ -170,10 +176,37 @@ void parsePositionFromJson(JsonObjectConst posObj, ReadBookYPosition& pos) {
   }
 }
 
+void upsertParticipantName(std::vector<std::pair<std::string, std::string>>& participants, const std::string& uid,
+                           const std::string& name) {
+  if (uid.empty() || name.empty() || name == "Reader") return;
+  for (auto& kv : participants) {
+    if (kv.first == uid) {
+      kv.second = name;
+      return;
+    }
+  }
+  if (participants.size() < 64) {
+    participants.emplace_back(uid, name);
+  }
+}
+
 void applySnapshotToCache(JsonObjectConst snapObj, ReadBookYBookCache& cache) {
   cache.anchors.clear();
   cache.highlights.clear();
   cache.comments.clear();
+
+  JsonObjectConst partObj = snapObj["participants"].as<JsonObjectConst>();
+  if (!partObj.isNull()) {
+    cache.participants.clear();
+    for (JsonPairConst kv : partObj) {
+      if (cache.participants.size() >= 64) break;
+      const char* uid = kv.key().c_str();
+      const char* name = kv.value().as<const char*>();
+      if (uid && uid[0] != '\0' && name && name[0] != '\0') {
+        cache.participants.emplace_back(uid, name);
+      }
+    }
+  }
 
   for (JsonObjectConst o : snapObj["anchors"].as<JsonArrayConst>()) {
     auto a = parseAnchorJson(o, cache.journeyId, cache.bookId);
@@ -185,7 +218,10 @@ void applySnapshotToCache(JsonObjectConst snapObj, ReadBookYBookCache& cache) {
   }
   for (JsonObjectConst o : snapObj["comments"].as<JsonArrayConst>()) {
     auto c = parseCommentJson(o, cache.journeyId, cache.bookId);
-    if (!c.id.empty()) cache.comments.push_back(std::move(c));
+    if (!c.id.empty()) {
+      upsertParticipantName(cache.participants, c.uid, c.authorName);
+      cache.comments.push_back(std::move(c));
+    }
   }
   parsePositionFromJson(snapObj["position"].as<JsonObjectConst>(), cache.position);
 }
@@ -217,7 +253,10 @@ void applyDeltaChangesToCache(JsonArrayConst changesArr, ReadBookYBookCache& cac
       if (!h.id.empty()) upsertById(cache.highlights, std::move(h));
     } else if (entityType == "comment") {
       auto c = parseCommentJson(data, cache.journeyId, cache.bookId);
-      if (!c.id.empty()) upsertById(cache.comments, std::move(c));
+      if (!c.id.empty()) {
+        upsertParticipantName(cache.participants, c.uid, c.authorName);
+        upsertById(cache.comments, std::move(c));
+      }
     } else if (entityType == "anchor") {
       auto a = parseAnchorJson(data, cache.journeyId, cache.bookId);
       if (!a.id.empty()) upsertById(cache.anchors, std::move(a));
@@ -255,56 +294,79 @@ bool ReadBookYSync::fetchLibrary(std::vector<ReadBookYBookMeta>& outBooks, std::
     return false;
   }
 
-  // Build map of previously known local paths so downloaded status stays instant
-  std::vector<ReadBookYBookMeta> prevBooks;
-  ReadBookYStorage::loadLibraryCache(prevBooks);
-  std::unordered_map<std::string, std::string> localPathByJourney;
-  for (const auto& pb : prevBooks) {
-    if (!pb.localPath.empty() && Storage.exists(pb.localPath.c_str())) {
-      localPathByJourney[pb.journeyId] = pb.localPath;
-    }
-  }
-
+  // Defer reading the cached library / building localPath maps until AFTER all HTTPS calls
+  // finish so internal DRAM stays maximally contiguous for mbedTLS on readbooky.social.
   std::vector<ReadBookYBookMeta> fetched;
   std::string cursor;
   for (int page = 0; page < 10; ++page) {
     std::string url = std::string(READBOOKY_API_BASE_URL) + "/library?limit=30";
     if (!cursor.empty()) url += "&cursor=" + cursor;
 
-    const HttpResponse res = ReadBookYClient::getJson(url, idToken);
-    if (!res.ok()) {
-      ReadBookYAuth::secureScrub(idToken);
-      errorOut = res.error.empty() ? "Library fetch failed" : res.error;
-      ReadBookYStorage::loadLibraryCache(outBooks);
-      return false;
+    bool hasNext = false;
+    {
+      HttpResponse res = ReadBookYClient::getJson(url, idToken);
+      if (!res.ok()) {
+        ReadBookYAuth::secureScrub(idToken);
+        errorOut = res.error.empty() ? "Library fetch failed" : res.error;
+        ReadBookYStorage::loadLibraryCache(outBooks);
+        return false;
+      }
+
+      JsonDocument doc(&PsramJsonAllocator::instance());
+      const bool parseFailed = static_cast<bool>(deserializeJson(doc, res.body));
+      std::string().swap(res.body);
+      if (parseFailed) {
+        ReadBookYAuth::secureScrub(idToken);
+        errorOut = "Invalid library response";
+        ReadBookYStorage::loadLibraryCache(outBooks);
+        return false;
+      }
+
+      for (JsonObjectConst o : doc["books"].as<JsonArrayConst>()) {
+        ReadBookYBookMeta b;
+        b.journeyId = o["journeyId"] | "";
+        b.journeyName = o["journeyName"] | "";
+        b.bookId = o["bookId"] | "";
+        b.editionId = o["editionId"] | "";
+        b.workId = o["workId"] | "";
+        b.title = o["title"] | "Untitled";
+        b.author = o["author"] | "";
+        b.language = o["language"] | "en";
+        b.coverUrl = o["coverUrl"] | "";
+        b.fileSize = o["fileSize"] | 0ULL;
+        b.epubSha256 = o["epubSha256"] | "";
+        b.pageReady = o["pageReady"] | false;
+        b.participantCount = o["participantCount"] | 1;
+        b.updatedAtMs = o["updatedAtMs"] | 0LL;
+        parsePositionFromJson(o["progress"].as<JsonObjectConst>(), b.progress);
+        if (!b.journeyId.empty()) fetched.push_back(std::move(b));
+      }
+
+      const char* next = doc["nextCursor"].as<const char*>();
+      if (next && next[0] != '\0') {
+        cursor = next;
+        hasNext = true;
+      }
+    }
+    if (!hasNext) break;
+  }
+
+  ReadBookYAuth::secureScrub(idToken);
+
+  // Now reconcile previously known local EPUB paths after all TLS sessions are closed
+  {
+    std::unordered_map<std::string, std::string> localPathByJourney;
+    {
+      std::vector<ReadBookYBookMeta> prevBooks;
+      ReadBookYStorage::loadLibraryCache(prevBooks);
+      for (const auto& pb : prevBooks) {
+        if (!pb.localPath.empty() && Storage.exists(pb.localPath.c_str())) {
+          localPathByJourney[pb.journeyId] = pb.localPath;
+        }
+      }
     }
 
-    JsonDocument doc;
-    if (deserializeJson(doc, res.body)) {
-      ReadBookYAuth::secureScrub(idToken);
-      errorOut = "Invalid library response";
-      ReadBookYStorage::loadLibraryCache(outBooks);
-      return false;
-    }
-
-    for (JsonObjectConst o : doc["books"].as<JsonArrayConst>()) {
-      ReadBookYBookMeta b;
-      b.journeyId = o["journeyId"] | "";
-      b.journeyName = o["journeyName"] | "";
-      b.bookId = o["bookId"] | "";
-      b.editionId = o["editionId"] | "";
-      b.workId = o["workId"] | "";
-      b.title = o["title"] | "Untitled";
-      b.author = o["author"] | "";
-      b.language = o["language"] | "en";
-      b.coverUrl = o["coverUrl"] | "";
-      b.fileSize = o["fileSize"] | 0ULL;
-      b.epubSha256 = o["epubSha256"] | "";
-      b.pageReady = o["pageReady"] | false;
-      b.participantCount = o["participantCount"] | 1;
-      b.updatedAtMs = o["updatedAtMs"] | 0LL;
-      parsePositionFromJson(o["progress"].as<JsonObjectConst>(), b.progress);
-
+    for (auto& b : fetched) {
       auto it = localPathByJourney.find(b.journeyId);
       if (it != localPathByJourney.end()) {
         b.localPath = it->second;
@@ -316,15 +378,9 @@ bool ReadBookYSync::fetchLibrary(std::vector<ReadBookYBookMeta>& outBooks, std::
         }
       }
       b.downloaded = !b.localPath.empty() && Storage.exists(b.localPath.c_str());
-      if (!b.journeyId.empty()) fetched.push_back(std::move(b));
     }
-
-    const char* next = doc["nextCursor"].as<const char*>();
-    if (!next || next[0] == '\0') break;
-    cursor = next;
   }
 
-  ReadBookYAuth::secureScrub(idToken);
   ReadBookYStorage::saveLibraryCache(fetched);
   outBooks = std::move(fetched);
   return true;
@@ -336,36 +392,47 @@ bool ReadBookYSync::downloadBook(ReadBookYBookMeta& bookInOut, std::string& erro
   ReadBookYStorage::ensureDirectories();
   esp_rom_printf("[RBY-DL] stage=downloadBook_enter\n");
 
-  std::string idToken;
-  if (!READBOOKY_AUTH.ensureIdToken(idToken, errorOut)) {
-    esp_rom_printf("[RBY-DL] stage=ensureIdToken_failed\n");
-    return false;
+  std::string signedUrl;
+  std::string sha256;
+  uint64_t fileSize = bookInOut.fileSize;
+  std::string editionId;
+  std::string workId;
+
+  // Keep metadata fetch response & JSON DOM in an explicit scope so they are freed before GCS TLS opens.
+  {
+    std::string idToken;
+    if (!READBOOKY_AUTH.ensureIdToken(idToken, errorOut)) {
+      esp_rom_printf("[RBY-DL] stage=ensureIdToken_failed\n");
+      return false;
+    }
+
+    const std::string targetId = !bookInOut.editionId.empty() ? bookInOut.editionId : bookInOut.bookId;
+    const std::string url = std::string(READBOOKY_API_BASE_URL) + "/books/" + targetId + "/download";
+    esp_rom_printf("[RBY-DL] stage=fetch_download_meta urlLength=%u\n", static_cast<unsigned>(url.size()));
+    HttpResponse res = ReadBookYClient::getJson(url, idToken);
+    ReadBookYAuth::secureScrub(idToken);
+
+    if (!res.ok()) {
+      esp_rom_printf("[RBY-DL] stage=fetch_download_meta_failed status=%d\n", res.statusCode);
+      errorOut = res.error.empty() ? "Download authorization failed" : res.error;
+      return false;
+    }
+
+    JsonDocument doc(&PsramJsonAllocator::instance());
+    const bool parseFailed = static_cast<bool>(deserializeJson(doc, res.body));
+    std::string().swap(res.body);
+    if (parseFailed) {
+      esp_rom_printf("[RBY-DL] stage=parse_download_meta_failed\n");
+      errorOut = "Invalid download metadata";
+      return false;
+    }
+
+    signedUrl = doc["downloadUrl"] | "";
+    sha256 = doc["epubSha256"] | bookInOut.epubSha256;
+    fileSize = doc["fileSize"] | bookInOut.fileSize;
+    editionId = doc["editionId"] | bookInOut.editionId;
+    workId = doc["workId"] | bookInOut.workId;
   }
-
-  const std::string targetId = !bookInOut.editionId.empty() ? bookInOut.editionId : bookInOut.bookId;
-  const std::string url = std::string(READBOOKY_API_BASE_URL) + "/books/" + targetId + "/download";
-  esp_rom_printf("[RBY-DL] stage=fetch_download_meta urlLength=%u\n", static_cast<unsigned>(url.size()));
-  const HttpResponse res = ReadBookYClient::getJson(url, idToken);
-  ReadBookYAuth::secureScrub(idToken);
-
-  if (!res.ok()) {
-    esp_rom_printf("[RBY-DL] stage=fetch_download_meta_failed status=%d\n", res.statusCode);
-    errorOut = res.error.empty() ? "Download authorization failed" : res.error;
-    return false;
-  }
-
-  JsonDocument doc;
-  if (deserializeJson(doc, res.body)) {
-    esp_rom_printf("[RBY-DL] stage=parse_download_meta_failed bodyLen=%u\n", static_cast<unsigned>(res.body.size()));
-    errorOut = "Invalid download metadata";
-    return false;
-  }
-
-  const std::string signedUrl = doc["downloadUrl"] | "";
-  const std::string sha256 = doc["epubSha256"] | bookInOut.epubSha256;
-  const uint64_t fileSize = doc["fileSize"] | bookInOut.fileSize;
-  const std::string editionId = doc["editionId"] | bookInOut.editionId;
-  const std::string workId = doc["workId"] | bookInOut.workId;
 
   if (signedUrl.empty()) {
     esp_rom_printf("[RBY-DL] stage=missing_signed_url\n");
@@ -420,6 +487,119 @@ bool ReadBookYSync::downloadBook(ReadBookYBookMeta& bookInOut, std::string& erro
   return true;
 }
 
+bool isSafeDictFileName(const std::string& name) {
+  if (name.empty() || name.size() > 120 || name[0] == '.') return false;
+  if (name.find("..") != std::string::npos) return false;
+  for (const char c : name) {
+    if (c == '/' || c == '\\' || c == '\0') return false;
+  }
+  return true;
+}
+
+bool endsWithLower(const std::string& s, const char* suffix) {
+  const size_t slen = strlen(suffix);
+  if (s.size() < slen) return false;
+  for (size_t i = 0; i < slen; ++i) {
+    const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(s[s.size() - slen + i])));
+    if (a != suffix[i]) return false;
+  }
+  return true;
+}
+
+bool isValidSha256Hex(const std::string& s) {
+  if (s.size() != 64) return false;
+  for (const char c : s) {
+    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+  }
+  return true;
+}
+
+std::string toLowerAscii(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+bool parseDictPackJson(JsonObjectConst o, ReadBookYDictionaryPack& pack) {
+  if (o.isNull()) return false;
+  pack = {};
+  pack.id = o["id"] | "";
+  pack.folderName = o["folderName"] | pack.id;
+  pack.stem = o["stem"] | "";
+  pack.name = o["name"] | pack.id;
+  pack.shortName = o["shortName"] | pack.name;
+  pack.language = o["language"] | "en";
+  pack.version = o["version"] | "";
+  pack.source = o["source"] | "";
+  pack.sourceUrl = o["sourceUrl"] | "";
+  pack.license = o["license"] | "";
+  pack.attribution = o["attribution"] | "";
+  pack.totalBytes = o["totalBytes"] | 0ULL;
+
+  uint64_t summedBytes = 0;
+  for (JsonObjectConst fObj : o["files"].as<JsonArrayConst>()) {
+    ReadBookYDictionaryFile f;
+    f.name = fObj["name"] | "";
+    f.size = fObj["size"] | 0ULL;
+    f.sha256 = toLowerAscii(fObj["sha256"] | "");
+    f.downloadUrl = fObj["downloadUrl"] | "";
+    if (!isSafeDictFileName(f.name) || f.size == 0 || !isValidSha256Hex(f.sha256) ||
+        !ReadBookYClient::isHttpsUrl(f.downloadUrl)) {
+      return false;
+    }
+    summedBytes += f.size;
+    pack.files.push_back(std::move(f));
+  }
+  if (pack.totalBytes == 0) pack.totalBytes = summedBytes;
+  return !pack.id.empty() && !pack.version.empty() && !pack.license.empty() && !pack.files.empty();
+}
+
+void saveInstalledDictionaryMeta(const ReadBookYInstalledDictionary& info) {
+  ReadBookYStorage::ensureDirectories();
+  JsonDocument doc(&PsramJsonAllocator::instance());
+  doc["id"] = info.id;
+  doc["folderName"] = info.folderName;
+  doc["stem"] = info.stem;
+  doc["name"] = info.name;
+  doc["shortName"] = info.shortName;
+  doc["version"] = info.version;
+  doc["license"] = info.license;
+  doc["attribution"] = info.attribution;
+  doc["totalBytes"] = info.totalBytes;
+  doc["installedAtMs"] = info.installedAtMs;
+  std::string raw;
+  serializeJson(doc, raw);
+  ReadBookYStorage::writeAtomicString(DICTIONARY_INSTALLED_PATH, raw);
+}
+
+bool ReadBookYSync::loadInstalledDictionary(ReadBookYInstalledDictionary& outInfo) const {
+  outInfo = {};
+  std::string raw;
+  if (!ReadBookYStorage::readStringFile(DICTIONARY_INSTALLED_PATH, 16U * 1024U, raw)) return false;
+  JsonDocument doc(&PsramJsonAllocator::instance());
+  if (deserializeJson(doc, raw)) return false;
+  outInfo.id = doc["id"] | "";
+  outInfo.folderName = doc["folderName"] | "";
+  outInfo.stem = doc["stem"] | "";
+  outInfo.name = doc["name"] | "";
+  outInfo.shortName = doc["shortName"] | "";
+  outInfo.version = doc["version"] | "";
+  outInfo.license = doc["license"] | "";
+  outInfo.attribution = doc["attribution"] | "";
+  outInfo.totalBytes = doc["totalBytes"] | 0ULL;
+  outInfo.installedAtMs = doc["installedAtMs"] | 0LL;
+  if (outInfo.folderName.empty()) return false;
+
+  // Verify the live dictionary folder still exists and resolves in CrossPoint's registry
+  std::string resolved;
+  return DictionaryRegistry::resolveBasePath(outInfo.folderName.c_str(), resolved);
+}
+
+bool ReadBookYSync::isDictionaryPackCurrent(const ReadBookYDictionaryPack& pack) const {
+  ReadBookYInstalledDictionary installed;
+  if (!loadInstalledDictionary(installed)) return false;
+  return installed.id == pack.id && installed.version == pack.version;
+}
+
 bool ReadBookYSync::fetchDictionaries(std::vector<ReadBookYDictionaryPack>& outPacks, std::string& errorOut) {
   outPacks.clear();
   errorOut.clear();
@@ -435,7 +615,7 @@ bool ReadBookYSync::fetchDictionaries(std::vector<ReadBookYDictionaryPack>& outP
     return false;
   }
 
-  JsonDocument doc;
+  JsonDocument doc(&PsramJsonAllocator::instance());
   if (deserializeJson(doc, res.body)) {
     errorOut = "Invalid dictionary manifest";
     return false;
@@ -448,23 +628,14 @@ bool ReadBookYSync::fetchDictionaries(std::vector<ReadBookYDictionaryPack>& outP
 
   for (JsonObjectConst o : doc["dictionaries"].as<JsonArrayConst>()) {
     ReadBookYDictionaryPack pack;
-    pack.id = o["id"] | "";
-    pack.name = o["name"] | pack.id;
-    pack.language = o["language"] | "en";
-    pack.version = o["version"] | "1.0";
-    pack.license = o["license"] | "";
-    pack.attribution = o["attribution"] | "";
-    pack.totalBytes = o["totalBytes"] | 0ULL;
-    for (JsonObjectConst fObj : o["files"].as<JsonArrayConst>()) {
-      ReadBookYDictionaryFile f;
-      f.name = fObj["name"] | "";
-      f.size = fObj["size"] | 0ULL;
-      f.sha256 = fObj["sha256"] | "";
-      f.downloadUrl = fObj["downloadUrl"] | "";
-      if (!f.name.empty() && !f.downloadUrl.empty()) pack.files.push_back(std::move(f));
-    }
-    if (!pack.id.empty() && !pack.files.empty()) {
+    if (parseDictPackJson(o, pack)) {
       outPacks.push_back(std::move(pack));
+    }
+  }
+  if (outPacks.empty() && !doc["dictionary"].isNull()) {
+    ReadBookYDictionaryPack single;
+    if (parseDictPackJson(doc["dictionary"].as<JsonObjectConst>(), single)) {
+      outPacks.push_back(std::move(single));
     }
   }
   return true;
@@ -478,35 +649,218 @@ bool ReadBookYSync::installDictionaryPack(const ReadBookYDictionaryPack& pack, s
     return false;
   }
 
-  Storage.ensureDirectoryExists(DICTIONARY_DIR);
-  const std::string packDir = std::string(DICTIONARY_DIR) + "/" + ReadBookYStorage::sanitizeFileSegment(pack.id, 48);
-  Storage.ensureDirectoryExists(packDir.c_str());
+  // Cap folder name at 31 chars to match CrossPointSettings::dictionaryName[32]
+  const std::string rawFolder = pack.folderName.empty() ? pack.id : pack.folderName;
+  const std::string folderName = ReadBookYStorage::sanitizeFileSegment(rawFolder, 31);
+  if (folderName.empty() || folderName[0] == '.') {
+    errorOut = "Invalid dictionary folder name";
+    return false;
+  }
 
-  uint64_t cumulativeDone = 0;
+  // Validate required StarDict file set before starting any download
+  std::string idxStem;
+  bool hasIfo = false;
+  bool hasDictData = false;
+  bool hasAttributionFile = false;
   for (const auto& f : pack.files) {
-    const std::string destPath = packDir + "/" + f.name;
-    auto cb = [&](uint64_t done, uint64_t /*fileTotal*/) {
-      if (onProgress) onProgress(cumulativeDone + done, pack.totalBytes);
-    };
-    if (!ReadBookYClient::downloadFileResumable(f.downloadUrl, destPath, f.sha256, f.size, errorOut, cb)) {
+    if (!isSafeDictFileName(f.name) || f.size == 0 || !isValidSha256Hex(f.sha256) ||
+        !ReadBookYClient::isHttpsUrl(f.downloadUrl)) {
+      errorOut = "Invalid file entry in dictionary manifest";
       return false;
     }
+    if (endsWithLower(f.name, ".idx.gz")) {
+      errorOut = "Compressed .idx.gz is not supported";
+      return false;
+    }
+    if (endsWithLower(f.name, ".idx")) {
+      const std::string stem = f.name.substr(0, f.name.size() - 4);
+      if (!idxStem.empty() && idxStem != stem) {
+        errorOut = "Dictionary pack contains multiple .idx files";
+        return false;
+      }
+      idxStem = stem;
+    }
+    if (endsWithLower(f.name, "attribution.txt")) {
+      hasAttributionFile = true;
+    }
+  }
+  if (idxStem.empty()) {
+    errorOut = "Dictionary pack is missing an uncompressed .idx file";
+    return false;
+  }
+  for (const auto& f : pack.files) {
+    if (f.name == idxStem + ".ifo") hasIfo = true;
+    if (f.name == idxStem + ".dict" || f.name == idxStem + ".dict.dz") hasDictData = true;
+  }
+  if (!hasIfo || !hasDictData) {
+    errorOut = "Dictionary pack is missing required .ifo or .dict/.dict.dz files";
+    return false;
+  }
+
+  // Stage all downloads OUTSIDE `/dictionaries/` so CrossPoint never sees a
+  // partially-installed dictionary and any existing working dictionary stays untouched.
+  ReadBookYStorage::ensureDirectories();
+  Storage.ensureDirectoryExists(DICTIONARY_STAGE_DIR);
+  const std::string stageDir = std::string(DICTIONARY_STAGE_DIR) + "/" + folderName;
+  Storage.ensureDirectoryExists(stageDir.c_str());
+
+  // Clean stale files in stageDir that do not belong to this pack (preserving matching .part/.part.meta for resume)
+  {
+    std::unordered_set<std::string> allowedStageNames;
+    for (const auto& f : pack.files) {
+      allowedStageNames.insert(f.name);
+      allowedStageNames.insert(f.name + ".part");
+      allowedStageNames.insert(f.name + ".part.meta");
+    }
+    if (auto dir = Storage.open(stageDir.c_str()); dir && dir.isDirectory()) {
+      dir.rewindDirectory();
+      std::vector<std::string> stale;
+      char entryName[140];
+      for (auto ent = dir.openNextFile(); ent; ent = dir.openNextFile()) {
+        ent.getName(entryName, sizeof(entryName));
+        if (allowedStageNames.find(entryName) == allowedStageNames.end()) {
+          stale.emplace_back(stageDir + "/" + entryName);
+        }
+      }
+      dir.close();
+      for (const auto& s : stale) {
+        Storage.remove(s.c_str());
+      }
+    }
+  }
+
+  // Stream every file to SD via verified HTTPS with Range resume + SHA-256 validation
+  uint64_t cumulativeDone = 0;
+  const uint64_t totalPackBytes = pack.totalBytes > 0 ? pack.totalBytes : 1ULL;
+  for (const auto& f : pack.files) {
+    const std::string stagedFile = stageDir + "/" + f.name;
+    // Skip re-download if an already-verified file with exact size + SHA-256 is staged
+    bool alreadyVerified = false;
+    if (Storage.exists(stagedFile.c_str())) {
+      HalFile existing;
+      if (Storage.openFileForRead("RBYDICT", stagedFile, existing)) {
+        const uint64_t existingSz = existing.fileSize64();
+        existing.close();
+        std::string existingSha;
+        if (existingSz == f.size && ReadBookYClient::computeFileSha256(stagedFile, existingSha) &&
+            existingSha == f.sha256) {
+          alreadyVerified = true;
+        }
+      }
+      if (!alreadyVerified) {
+        Storage.remove(stagedFile.c_str());
+      }
+    }
+
+    if (!alreadyVerified) {
+      auto cb = [&](uint64_t done, uint64_t /*fileTotal*/) {
+        if (onProgress) onProgress(cumulativeDone + done, totalPackBytes);
+      };
+      if (!ReadBookYClient::downloadFileResumable(f.downloadUrl, stagedFile, f.sha256, f.size, errorOut, cb)) {
+        // Leave valid .part files in stageDir for resume; live /dictionaries/ is untouched.
+        return false;
+      }
+    }
     cumulativeDone += f.size;
+    if (onProgress) onProgress(cumulativeDone, totalPackBytes);
   }
 
-  // Persist license/attribution notice alongside the StarDict pack
-  if (!pack.license.empty() || !pack.attribution.empty()) {
+  // Final pre-activation verification: confirm ALL files exist in stageDir with exact size & SHA-256
+  for (const auto& f : pack.files) {
+    const std::string stagedFile = stageDir + "/" + f.name;
+    HalFile checkFile;
+    if (!Storage.openFileForRead("RBYDICT", stagedFile, checkFile)) {
+      errorOut = "Staged file missing: " + f.name;
+      return false;
+    }
+    const uint64_t actualSize = checkFile.fileSize64();
+    checkFile.close();
+    if (actualSize != f.size) {
+      Storage.remove(stagedFile.c_str());
+      errorOut = "Staged size mismatch for " + f.name;
+      return false;
+    }
+    std::string actualSha;
+    if (!ReadBookYClient::computeFileSha256(stagedFile, actualSha) || actualSha != f.sha256) {
+      Storage.remove(stagedFile.c_str());
+      errorOut = "Staged SHA-256 mismatch for " + f.name;
+      return false;
+    }
+  }
+
+  // Ensure license/attribution notice is preserved alongside the StarDict pack
+  if (!hasAttributionFile && (!pack.license.empty() || !pack.attribution.empty())) {
     const std::string licContent = "Dictionary: " + pack.name + " (" + pack.version + ")\nLicense: " + pack.license +
-                                   "\nAttribution: " + pack.attribution + "\n";
-    ReadBookYStorage::writeAtomicString(packDir + "/ATTRIBUTION.txt", licContent);
+                                   "\nSource: " + pack.source + "\nAttribution: " + pack.attribution + "\n";
+    ReadBookYStorage::writeAtomicString(stageDir + "/ATTRIBUTION.txt", licContent);
   }
 
-  // Select this dictionary in CrossPoint settings if user hasn't picked one yet
-  if (SETTINGS.dictionaryName[0] == '\0') {
-    snprintf(SETTINGS.dictionaryName, sizeof(SETTINGS.dictionaryName), "%s",
-             ReadBookYStorage::sanitizeFileSegment(pack.id, 48).c_str());
+  // Atomically swap staged directory into live `/dictionaries/<folderName>`,
+  // backing up any existing live dictionary first so failure preserves it intact.
+  Storage.ensureDirectoryExists(DICTIONARY_DIR);
+  const std::string liveDir = std::string(DICTIONARY_DIR) + "/" + folderName;
+  const std::string backupDir = std::string(DICTIONARY_DIR) + "/.bak_" + folderName;
+
+  if (Storage.exists(backupDir.c_str())) {
+    Storage.removeDir(backupDir.c_str());
+  }
+
+  bool hadExistingLive = false;
+  if (Storage.exists(liveDir.c_str())) {
+    if (!Storage.rename(liveDir.c_str(), backupDir.c_str())) {
+      errorOut = "Failed backing up existing dictionary before update";
+      return false;
+    }
+    hadExistingLive = true;
+  }
+
+  if (!Storage.rename(stageDir.c_str(), liveDir.c_str())) {
+    if (hadExistingLive) {
+      Storage.rename(backupDir.c_str(), liveDir.c_str());
+    }
+    errorOut = "Failed activating verified dictionary directory";
+    return false;
+  }
+
+  // Verify live CrossPoint DictionaryRegistry + Dictionary parser open it cleanly at runtime!
+  std::string resolvedBase;
+  Dictionary verifyDict;
+  if (!DictionaryRegistry::resolveBasePath(folderName.c_str(), resolvedBase) || !verifyDict.open(folderName.c_str())) {
+    LOG_ERR("RBYDICT", "CrossPoint parser rejected newly installed dictionary '%s'; rolling back", folderName.c_str());
+    Storage.removeDir(liveDir.c_str());
+    if (hadExistingLive) {
+      Storage.rename(backupDir.c_str(), liveDir.c_str());
+    }
+    errorOut = "Installed dictionary failed CrossPoint compatibility check";
+    return false;
+  }
+
+  if (hadExistingLive && Storage.exists(backupDir.c_str())) {
+    Storage.removeDir(backupDir.c_str());
+  }
+
+  // Record installed dictionary metadata for ReadBooky Settings status & update checks
+  ReadBookYInstalledDictionary installed;
+  installed.id = pack.id;
+  installed.folderName = folderName;
+  installed.stem = idxStem;
+  installed.name = pack.name;
+  installed.shortName = pack.shortName.empty() ? folderName : pack.shortName;
+  installed.version = pack.version;
+  installed.license = pack.license;
+  installed.attribution = pack.attribution;
+  installed.totalBytes = pack.totalBytes;
+  installed.installedAtMs = nowEpochMs();
+  saveInstalledDictionaryMeta(installed);
+
+  // Activate in CrossPoint reader settings (no restart required: DictionaryRegistry
+  // rescans `/dictionaries/` dynamically and Dictionary opens on each Look Up).
+  if (SETTINGS.dictionaryName[0] == '\0' || strcmp(SETTINGS.dictionaryName, folderName.c_str()) == 0) {
+    snprintf(SETTINGS.dictionaryName, sizeof(SETTINGS.dictionaryName), "%s", folderName.c_str());
     SETTINGS.saveToFile();
   }
+  LOG_INF("RBYDICT", "Activated verified StarDict '%s' v%s at %s", installed.shortName.c_str(),
+          installed.version.c_str(), liveDir.c_str());
   return true;
 }
 
@@ -978,41 +1332,44 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
 
   while (hasMore && pageLoops < 10) {
     ++pageLoops;
-    JsonDocument reqDoc;
-    reqDoc["journeyId"] = journeyId;
-    if (!cache.bookId.empty()) reqDoc["bookId"] = cache.bookId;
-    if (!cache.editionId.empty()) reqDoc["editionId"] = cache.editionId;
-    reqDoc["deviceId"] = READBOOKY_AUTH.deviceId();
-    reqDoc["limit"] = 100;
-
-    if (cache.cursor.initialized) {
-      JsonObject cObj = reqDoc["cursor"].to<JsonObject>();
-      cObj["changedAtMs"] = cache.cursor.changedAtMs;
-      cObj["changeId"] = cache.cursor.changeId;
-    } else {
-      reqDoc["cursor"] = nullptr;
-    }
-
-    if (!sentOps && !journeyOps.empty()) {
-      JsonArray opsArr = reqDoc["operations"].to<JsonArray>();
-      for (const auto& op : journeyOps) {
-        JsonObject o = opsArr.add<JsonObject>();
-        o["operationId"] = op.operationId;
-        o["type"] = op.type;
-        o["entityId"] = op.entityId;
-        JsonDocument pParsed;
-        if (!deserializeJson(pParsed, op.payloadJson)) {
-          o["payload"] = pParsed.as<JsonVariantConst>();
-        }
-      }
-      sentOps = true;
-    }
-
     std::string reqBody;
-    serializeJson(reqDoc, reqBody);
+    {
+      JsonDocument reqDoc(&PsramJsonAllocator::instance());
+      reqDoc["journeyId"] = journeyId;
+      if (!cache.bookId.empty()) reqDoc["bookId"] = cache.bookId;
+      if (!cache.editionId.empty()) reqDoc["editionId"] = cache.editionId;
+      reqDoc["deviceId"] = READBOOKY_AUTH.deviceId();
+      reqDoc["limit"] = 100;
+
+      if (cache.cursor.initialized) {
+        JsonObject cObj = reqDoc["cursor"].to<JsonObject>();
+        cObj["changedAtMs"] = cache.cursor.changedAtMs;
+        cObj["changeId"] = cache.cursor.changeId;
+      } else {
+        reqDoc["cursor"] = nullptr;
+      }
+
+      if (!sentOps && !journeyOps.empty()) {
+        JsonArray opsArr = reqDoc["operations"].to<JsonArray>();
+        for (const auto& op : journeyOps) {
+          JsonObject o = opsArr.add<JsonObject>();
+          o["operationId"] = op.operationId;
+          o["type"] = op.type;
+          o["entityId"] = op.entityId;
+          JsonDocument pParsed(&PsramJsonAllocator::instance());
+          if (!deserializeJson(pParsed, op.payloadJson)) {
+            o["payload"] = pParsed.as<JsonVariantConst>();
+          }
+        }
+        sentOps = true;
+      }
+
+      serializeJson(reqDoc, reqBody);
+    }
 
     const std::string url = std::string(READBOOKY_API_BASE_URL) + "/sync";
-    const HttpResponse res = ReadBookYClient::postJson(url, reqBody, idToken);
+    HttpResponse res = ReadBookYClient::postJson(url, reqBody, idToken);
+    std::string().swap(reqBody);
 
     if (!res.ok()) {
       ReadBookYAuth::secureScrub(idToken);
@@ -1022,8 +1379,10 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
       return false;
     }
 
-    JsonDocument respDoc;
-    if (deserializeJson(respDoc, res.body)) {
+    JsonDocument respDoc(&PsramJsonAllocator::instance());
+    const bool parseFailed = static_cast<bool>(deserializeJson(respDoc, res.body));
+    std::string().swap(res.body);
+    if (parseFailed) {
       ReadBookYAuth::secureScrub(idToken);
       errorOut = "Invalid sync JSON";
       std::lock_guard<std::mutex> sl(statusMutex_);
@@ -1157,6 +1516,10 @@ bool ReadBookYSync::syncAllNow(std::string& errorOut) {
   std::vector<ReadBookYBookMeta> refreshed;
   std::string libErr;
   fetchLibrary(refreshed, libErr);
+
+  // Piggyback passive 24-hour OTA check ONLY while Wi-Fi is already connected.
+  // Never wakes Wi-Fi and never installs silently.
+  READBOOKY_OTA.maybePassiveCheckWhileOnline();
   return allOk;
 }
 

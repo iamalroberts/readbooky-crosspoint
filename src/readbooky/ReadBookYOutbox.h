@@ -39,6 +39,8 @@ class ReadBookYOutbox {
                              const std::vector<ReadBookYOutboxOp>& rejectedOps);
 
   size_t pendingCount() const;
+  // Pending social/content mutations excluding routine `update_progress` operations.
+  size_t importantPendingCount() const;
   size_t rejectedCount() const;
   bool loadRejected(std::vector<ReadBookYOutboxOp>& outOps) const;
   bool clearRejected();

@@ -10,6 +10,8 @@
 #include <cctype>
 #include <cstring>
 
+#include "ReadBookYJsonAlloc.h"
+
 namespace readbooky {
 
 namespace {
@@ -78,6 +80,7 @@ bool ReadBookYStorage::ensureDirectories() {
   ok &= Storage.ensureDirectoryExists(OUTBOX_DIR);
   ok &= Storage.ensureDirectoryExists(BOOKS_CACHE_DIR);
   ok &= Storage.ensureDirectoryExists(PAGE_CACHE_DIR);
+  ok &= Storage.ensureDirectoryExists(OTA_DIR);
   ok &= Storage.ensureDirectoryExists("/Books");
   ok &= Storage.ensureDirectoryExists(EPUB_DOWNLOAD_DIR);
   return ok;
@@ -198,8 +201,10 @@ bool ReadBookYStorage::loadLibraryCache(std::vector<ReadBookYBookMeta>& outBooks
   std::string raw;
   if (!readStringFile(LIBRARY_CACHE_PATH, 128U * 1024U, raw)) return false;
 
-  JsonDocument doc;
-  if (deserializeJson(doc, raw)) return false;
+  JsonDocument doc(&PsramJsonAllocator::instance());
+  const bool parseFailed = static_cast<bool>(deserializeJson(doc, raw));
+  std::string().swap(raw);
+  if (parseFailed) return false;
   JsonArrayConst arr = doc["books"].as<JsonArrayConst>();
   if (arr.isNull()) return false;
 
@@ -236,7 +241,7 @@ bool ReadBookYStorage::loadLibraryCache(std::vector<ReadBookYBookMeta>& outBooks
 
 bool ReadBookYStorage::saveLibraryCache(const std::vector<ReadBookYBookMeta>& books) {
   ensureDirectories();
-  JsonDocument doc;
+  JsonDocument doc(&PsramJsonAllocator::instance());
   JsonArray arr = doc["books"].to<JsonArray>();
   for (const auto& b : books) {
     JsonObject o = arr.add<JsonObject>();
@@ -272,8 +277,10 @@ bool ReadBookYStorage::loadBookCache(const std::string& journeyId, ReadBookYBook
   std::string raw;
   if (!readStringFile(bookCachePath(journeyId), 384U * 1024U, raw)) return false;
 
-  JsonDocument doc;
-  if (deserializeJson(doc, raw)) return false;
+  JsonDocument doc(&PsramJsonAllocator::instance());
+  const bool parseFailed = static_cast<bool>(deserializeJson(doc, raw));
+  std::string().swap(raw);
+  if (parseFailed) return false;
 
   out.journeyId = doc["journeyId"] | journeyId;
   out.bookId = doc["bookId"] | "";
@@ -282,6 +289,18 @@ bool ReadBookYStorage::loadBookCache(const std::string& journeyId, ReadBookYBook
   out.cursor.changeId = doc["cursor"]["changeId"] | "";
   out.cursor.initialized = doc["cursor"]["initialized"] | false;
   readPosition(doc["position"].as<JsonObjectConst>(), out.position);
+
+  JsonObjectConst partObj = doc["participants"].as<JsonObjectConst>();
+  if (!partObj.isNull()) {
+    for (JsonPairConst kv : partObj) {
+      if (out.participants.size() >= 64) break;
+      const char* uid = kv.key().c_str();
+      const char* name = kv.value().as<const char*>();
+      if (uid && uid[0] != '\0' && name && name[0] != '\0') {
+        out.participants.emplace_back(uid, name);
+      }
+    }
+  }
 
   for (JsonObjectConst o : doc["anchors"].as<JsonArrayConst>()) {
     ReadBookYAnchor a;
@@ -372,7 +391,7 @@ bool ReadBookYStorage::saveBookCache(const ReadBookYBookCache& cache) {
   if (cache.journeyId.empty()) return false;
   ensureDirectories();
 
-  JsonDocument doc;
+  JsonDocument doc(&PsramJsonAllocator::instance());
   doc["journeyId"] = cache.journeyId;
   doc["bookId"] = cache.bookId;
   doc["editionId"] = cache.editionId;
@@ -380,6 +399,15 @@ bool ReadBookYStorage::saveBookCache(const ReadBookYBookCache& cache) {
   doc["cursor"]["changeId"] = cache.cursor.changeId;
   doc["cursor"]["initialized"] = cache.cursor.initialized;
   writePosition(doc["position"].to<JsonObject>(), cache.position);
+
+  if (!cache.participants.empty()) {
+    JsonObject partObj = doc["participants"].to<JsonObject>();
+    for (const auto& kv : cache.participants) {
+      if (!kv.first.empty() && !kv.second.empty()) {
+        partObj[kv.first] = kv.second;
+      }
+    }
+  }
 
   JsonArray ancArr = doc["anchors"].to<JsonArray>();
   for (const auto& a : cache.anchors) {

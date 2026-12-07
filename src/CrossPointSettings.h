@@ -442,6 +442,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t quickResumeSleepScreen = QUICK_RESUME_NEVER;
 #ifdef ENABLE_READBOOKY
   uint8_t readbookySyncOnSleep = 1;
+  // ReadBooky OTA channel: 0 = stable (default for all devices), 1 = beta (opt-in)
+  uint8_t readbookyOtaChannel = 0;
+  // Passive check at most once per 24h while Wi-Fi is already active (1 = enabled, 0 = off)
+  uint8_t readbookyOtaAutoCheck = 1;
 #endif
 
   static constexpr uint8_t MIN_SLEEP_TIMEOUT_MINUTES = 1;

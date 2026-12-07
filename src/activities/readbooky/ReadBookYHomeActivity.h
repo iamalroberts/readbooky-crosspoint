@@ -6,6 +6,7 @@
 #include "activities/UiListActivity.h"
 #include "components/OptionPopup.h"
 #include "readbooky/ReadBookYModels.h"
+#include "readbooky/ReadBookYOta.h"
 
 namespace readbooky {
 
@@ -24,7 +25,7 @@ class ReadBookYHomeActivity final : public UiListActivity {
   const char* headerTitle() const override;
 
  private:
-  enum class RowKind : uint8_t { SignIn, ContinueReading, Library, SyncNow, PageHistory, Settings };
+  enum class RowKind : uint8_t { UpdateAvailable, SignIn, ContinueReading, Library, SyncNow, PageHistory, Settings };
   struct RowEntry {
     RowKind kind;
     std::string label;
@@ -37,6 +38,8 @@ class ReadBookYHomeActivity final : public UiListActivity {
 
   ReadBookYBookMeta continueBook_;
   bool hasContinueBook_ = false;
+  OtaReleaseManifest pendingUpdate_;
+  bool hasPendingUpdate_ = false;
   std::vector<RowEntry> rows_;
   std::vector<freeink::ui::ListItem> rowItems_;
   OptionPopup popup_;

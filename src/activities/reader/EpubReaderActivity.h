@@ -256,6 +256,7 @@ class EpubReaderActivity final : public ReaderActivity {
   std::string readbookyNavReason_ = "sequential";
   OptionPopup readbookyPopup_;
   void openReadBookYHighlightActions(int clippingIndex);
+  void openReadBookYNotebook();
   void openReadBookYAskPage(const std::string& selectedText, uint32_t startOffset);
   void openReadBookYPageHistory();
   void runReadBookYSyncInReader();

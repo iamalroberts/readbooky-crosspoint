@@ -23,7 +23,10 @@
 #include <cstring>
 
 #include "ReadBookYConfig.h"
+#include "ReadBookYJsonAlloc.h"
 #include "ReadBookYStorage.h"
+
+#include <esp_heap_caps.h>
 
 namespace readbooky {
 
@@ -132,22 +135,22 @@ void classifyTransportFailure(esp_http_client_handle_t client, const esp_err_t e
 
   if (lastTls == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
     res.errorKind = HttpErrorKind::DnsFailed;
-    res.error = "Sync unavailable — DNS lookup failed.";
+    res.error = "Sync unavailable - DNS lookup failed.";
   } else if (lastTls == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT || lastTls == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT ||
              espErr == ESP_ERR_HTTP_READ_TIMEOUT || espErr == ESP_ERR_HTTP_EAGAIN ||
              espErr == ESP_ERR_HTTP_CONNECTING || res.sockErrno == ETIMEDOUT) {
     res.errorKind = HttpErrorKind::Timeout;
-    res.error = "Sync unavailable — connection timed out.";
+    res.error = "Sync unavailable - connection timed out.";
   } else if (certFlags != 0 || lastTls >= ESP_ERR_MBEDTLS_CERT_PARTLY_OK || mbedtlsErr != 0) {
     res.errorKind = HttpErrorKind::TlsFailed;
-    res.error = "Sync unavailable — secure connection failed.";
+    res.error = "Sync unavailable - secure connection failed.";
   } else if (espErr == ESP_ERR_HTTP_CONNECT || lastTls == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST ||
              lastTls == ESP_ERR_ESP_TLS_CANNOT_CREATE_SOCKET) {
     res.errorKind = HttpErrorKind::ConnectFailed;
-    res.error = "Sync unavailable — connection failed.";
+    res.error = "Sync unavailable - connection failed.";
   } else {
     res.errorKind = HttpErrorKind::TransportOther;
-    res.error = "Sync unavailable — connection failed.";
+    res.error = "Sync unavailable - connection failed.";
   }
 }
 
@@ -175,146 +178,226 @@ HttpResponse executeJsonRequest(const esp_http_client_method_t method, const std
       return res;
     }
 
-    HeaderCapture headers;
-    esp_http_client_config_t cfg;
-    configureVerifiedHttps(cfg, currentUrl.c_str(), method, &headers, /*rxBufSize=*/4096, /*txBufSize=*/2048);
-
     const std::string reqHost = extractHost(currentUrl);
     const bool attachAuth = !bearerToken.empty() && ReadBookYClient::matchesApiOrigin(currentUrl) &&
                             extractOrigin(currentUrl) == initialOrigin;
 
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-      res.errorKind = HttpErrorKind::TransportOther;
-      res.espErr = ESP_ERR_NO_MEM;
-      res.error = "Sync unavailable — connection failed.";
-      return res;
-    }
+    // Keep HTTP TX/RX buffers tight for JSON requests so internal DRAM stays contiguous for mbedTLS.
+    // Never inherit the 4096-byte GCS signed-URL TX buffer here:
+    //  - Unauthenticated requests (e.g. Firebase Auth refresh/sign-in) use 1024/1024.
+    //  - Authenticated ReadBooky API requests carry a ~1 KB Bearer JWT header and use 1024 RX / 2048 TX.
+    const int rxBufSize = 1024;
+    const int txBufSize = (attachAuth || currentUrl.size() > 512) ? 2048 : 1024;
 
-    esp_http_client_set_header(client, "Accept", "application/json");
-    esp_http_client_set_header(client, "User-Agent", "ReadBookY-CrossPoint-X4Pro/1.0");
-    if (!requestBody.empty()) {
-      esp_http_client_set_header(client, "Content-Type", "application/json");
-    }
+    bool shouldRedirect = false;
+    std::string redirectTarget;
+    bool overflow = false;
+    bool readErr = false;
 
-    // Send Bearer token ONLY to ReadBooky's configured API origin (and never after cross-origin redirects)
-    if (attachAuth) {
-      const std::string authVal = "Bearer " + bearerToken;
-      esp_http_client_set_header(client, "Authorization", authVal.c_str());
-    }
+    // Stage incoming response bytes in PSRAM while mbedTLS is open so internal DRAM is never
+    // fragmented by growing std::string buffers above the active TLS allocation.
+    uint8_t* psramStage = nullptr;
+    size_t psramStageCap = 0;
+    size_t psramStageLen = 0;
+    ScopedCleanup freePsramStage{[&psramStage]() {
+      if (psramStage) {
+        heap_caps_free(psramStage);
+        psramStage = nullptr;
+      }
+    }};
 
-    const esp_err_t err = esp_http_client_open(client, static_cast<int>(requestBody.size()));
-    if (err != ESP_OK) {
-      classifyTransportFailure(client, err, res);
-      LOG_ERR("RBYHTTP", "HTTPS open failed (%s, errno=%d, tls=0x%x) for host=%s", esp_err_to_name(err), res.sockErrno,
-              res.tlsErr, reqHost.c_str());
-      esp_http_client_cleanup(client);
-      return res;
-    }
+    {
+      HeaderCapture headers;
+      esp_http_client_config_t cfg;
+      configureVerifiedHttps(cfg, currentUrl.c_str(), method, &headers, rxBufSize, txBufSize);
 
-    if (!requestBody.empty()) {
-      size_t sent = 0;
-      while (sent < requestBody.size()) {
-        const int w = esp_http_client_write(client, requestBody.data() + sent,
-                                            static_cast<int>(requestBody.size() - sent));
-        if (w <= 0) {
-          classifyTransportFailure(client, ESP_ERR_HTTP_WRITE_DATA, res);
-          LOG_ERR("RBYHTTP", "HTTPS write failed (errno=%d) for host=%s", res.sockErrno, reqHost.c_str());
+      esp_http_client_handle_t client = esp_http_client_init(&cfg);
+      if (!client) {
+        res.errorKind = HttpErrorKind::TransportOther;
+        res.espErr = ESP_ERR_NO_MEM;
+        res.error = "Sync unavailable - connection failed.";
+        return res;
+      }
+
+      // Deterministic cleanup guarantee on every exit path (success, redirect, or error).
+      ScopedCleanup cleanupClient{[&client]() {
+        if (client) {
           esp_http_client_close(client);
           esp_http_client_cleanup(client);
+          client = nullptr;
+        }
+      }};
+
+      esp_http_client_set_header(client, "Accept", "application/json");
+      esp_http_client_set_header(client, "User-Agent", "ReadBookY-CrossPoint-X4Pro/1.0");
+      esp_http_client_set_header(client, "Connection", "close");
+      if (!requestBody.empty()) {
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+      }
+
+      // Send Bearer token ONLY to ReadBooky's configured API origin (and never after cross-origin redirects)
+      if (attachAuth) {
+        std::string authVal;
+        authVal.reserve(7 + bearerToken.size());
+        authVal.append("Bearer ");
+        authVal.append(bearerToken);
+        esp_http_client_set_header(client, "Authorization", authVal.c_str());
+        volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(authVal.data());
+        for (size_t i = 0; i < authVal.size(); ++i) p[i] = 0;
+        std::string().swap(authVal);
+      }
+
+      {
+        const auto preHeap = HalMemory::getInternalHeap();
+        rbyDlLog("[RBYHTTP] pre-open host=%s rxBuf=%d txBuf=%d", reqHost.c_str(), cfg.buffer_size, cfg.buffer_size_tx);
+        rbyDlLog("[RBYHTTP] pre-open freeHeap=%zu", preHeap.freeBytes);
+        rbyDlLog("[RBYHTTP] pre-open largestBlock=%zu", preHeap.largestBlockBytes);
+      }
+
+      const esp_err_t err = esp_http_client_open(client, static_cast<int>(requestBody.size()));
+      if (err != ESP_OK) {
+        classifyTransportFailure(client, err, res);
+        LOG_ERR("RBYHTTP", "HTTPS open failed (%s, errno=%d, tls=0x%x) for host=%s", esp_err_to_name(err),
+                res.sockErrno, res.tlsErr, reqHost.c_str());
+        return res;
+      }
+
+      if (!requestBody.empty()) {
+        size_t sent = 0;
+        while (sent < requestBody.size()) {
+          const int w = esp_http_client_write(client, requestBody.data() + sent,
+                                              static_cast<int>(requestBody.size() - sent));
+          if (w <= 0) {
+            classifyTransportFailure(client, ESP_ERR_HTTP_WRITE_DATA, res);
+            LOG_ERR("RBYHTTP", "HTTPS write failed (errno=%d) for host=%s", res.sockErrno, reqHost.c_str());
+            return res;
+          }
+          sent += static_cast<size_t>(w);
+        }
+      }
+
+      const int64_t contentLen = esp_http_client_fetch_headers(client);
+      const int rawStatus = esp_http_client_get_status_code(client);
+
+      // Distinguish transport/header-fetch failures from actual HTTP responses (never report HTTP -1)
+      if (contentLen < 0 || rawStatus < 100 || rawStatus >= 600) {
+        const esp_err_t hdrErr =
+            (contentLen == -ESP_ERR_HTTP_EAGAIN) ? ESP_ERR_HTTP_EAGAIN : ESP_ERR_HTTP_FETCH_HEADER;
+        classifyTransportFailure(client, hdrErr, res);
+        LOG_ERR("RBYHTTP", "HTTPS header fetch failed (contentLen=%lld rawStatus=%d errno=%d) for host=%s",
+                static_cast<long long>(contentLen), rawStatus, res.sockErrno, reqHost.c_str());
+        return res;
+      }
+
+      res.statusCode = rawStatus;
+
+      // Handle HTTPS redirects safely
+      if ((res.statusCode == 301 || res.statusCode == 302 || res.statusCode == 303 || res.statusCode == 307 ||
+           res.statusCode == 308) &&
+          !headers.location.empty()) {
+        shouldRedirect = true;
+        redirectTarget = std::move(headers.location);
+      } else if (contentLen > static_cast<int64_t>(MAX_JSON_RESPONSE_BYTES)) {
+        res.statusCode = 0;
+        res.errorKind = HttpErrorKind::ResponseTooLarge;
+        res.error = "Response exceeds safety cap";
+        return res;
+      } else {
+        // Read response into PSRAM chunk + PSRAM staging buffer so internal DRAM stays untouched while TLS is open.
+        constexpr size_t kReadChunkBytes = 1024;
+        auto psramChunk = HalMemory::allocatePsram(kReadChunkBytes);
+        std::unique_ptr<char[]> fallbackChunk;
+        char* readBuf = reinterpret_cast<char*>(psramChunk.get());
+        if (!readBuf) {
+          fallbackChunk = makeUniqueNoThrow<char[]>(kReadChunkBytes);
+          readBuf = fallbackChunk.get();
+        }
+        if (!readBuf) {
+          res.statusCode = 0;
+          res.errorKind = HttpErrorKind::TransportOther;
+          res.espErr = ESP_ERR_NO_MEM;
+          res.error = "Out of memory reading response";
           return res;
         }
-        sent += static_cast<size_t>(w);
+
+        const size_t initialCap =
+            (contentLen > 0 && contentLen <= static_cast<int64_t>(MAX_JSON_RESPONSE_BYTES))
+                ? static_cast<size_t>(contentLen)
+                : 2048U;
+        psramStage = static_cast<uint8_t*>(heap_caps_malloc(initialCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (psramStage) {
+          psramStageCap = initialCap;
+        } else {
+          res.body.clear();
+          if (contentLen > 0) res.body.reserve(static_cast<size_t>(contentLen));
+        }
+
+        while (true) {
+          const int n = esp_http_client_read(client, readBuf, static_cast<int>(kReadChunkBytes));
+          if (n < 0) {
+            readErr = true;
+            classifyTransportFailure(client, ESP_ERR_HTTP_READ_TIMEOUT, res);
+            break;
+          }
+          if (n == 0) break;
+          const size_t chunkLen = static_cast<size_t>(n);
+          const size_t currentLen = psramStage ? psramStageLen : res.body.size();
+          if (currentLen + chunkLen > MAX_JSON_RESPONSE_BYTES) {
+            overflow = true;
+            res.errorKind = HttpErrorKind::ResponseTooLarge;
+            res.error = "Response exceeded 256 KB limit";
+            break;
+          }
+          if (psramStage) {
+            if (psramStageLen + chunkLen > psramStageCap) {
+              const size_t nextCap = std::min<size_t>(
+                  MAX_JSON_RESPONSE_BYTES, std::max<size_t>(psramStageCap * 2U, psramStageLen + chunkLen));
+              auto* grown =
+                  static_cast<uint8_t*>(heap_caps_realloc(psramStage, nextCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+              if (!grown) {
+                readErr = true;
+                res.errorKind = HttpErrorKind::TransportOther;
+                res.espErr = ESP_ERR_NO_MEM;
+                res.error = "Out of memory buffering response";
+                break;
+              }
+              psramStage = grown;
+              psramStageCap = nextCap;
+            }
+            memcpy(psramStage + psramStageLen, readBuf, chunkLen);
+            psramStageLen += chunkLen;
+          } else {
+            res.body.append(readBuf, chunkLen);
+          }
+        }
       }
+      // End of scope: cleanupClient deterministically calls esp_http_client_close + esp_http_client_cleanup
+      // BEFORE we copy staged bytes into res.body or follow a redirect!
     }
 
-    const int64_t contentLen = esp_http_client_fetch_headers(client);
-    const int rawStatus = esp_http_client_get_status_code(client);
-
-    // Distinguish transport/header-fetch failures from actual HTTP responses (never report HTTP -1)
-    if (contentLen < 0 || rawStatus < 100 || rawStatus >= 600) {
-      const esp_err_t hdrErr =
-          (contentLen == -ESP_ERR_HTTP_EAGAIN) ? ESP_ERR_HTTP_EAGAIN : ESP_ERR_HTTP_FETCH_HEADER;
-      classifyTransportFailure(client, hdrErr, res);
-      LOG_ERR("RBYHTTP", "HTTPS header fetch failed (contentLen=%lld rawStatus=%d errno=%d) for host=%s",
-              static_cast<long long>(contentLen), rawStatus, res.sockErrno, reqHost.c_str());
-      esp_http_client_close(client);
-      esp_http_client_cleanup(client);
-      return res;
-    }
-
-    res.statusCode = rawStatus;
-
-    // Handle HTTPS redirects safely
-    if ((res.statusCode == 301 || res.statusCode == 302 || res.statusCode == 303 || res.statusCode == 307 ||
-         res.statusCode == 308) &&
-        !headers.location.empty()) {
-      esp_http_client_close(client);
-      esp_http_client_cleanup(client);
-      if (!ReadBookYClient::isHttpsUrl(headers.location)) {
+    if (shouldRedirect) {
+      if (!ReadBookYClient::isHttpsUrl(redirectTarget)) {
         res.statusCode = 0;
         res.errorKind = HttpErrorKind::SecurityBlocked;
         res.error = "Blocked HTTPS-to-HTTP redirect";
-        LOG_ERR("RBYHTTP", "Refused insecure redirect to host=%s", extractHost(headers.location).c_str());
+        LOG_ERR("RBYHTTP", "Refused insecure redirect to host=%s", extractHost(redirectTarget).c_str());
         return res;
       }
-      currentUrl = headers.location;
+      currentUrl = std::move(redirectTarget);
       continue;
     }
 
-    if (contentLen > static_cast<int64_t>(MAX_JSON_RESPONSE_BYTES)) {
-      res.statusCode = 0;
-      res.errorKind = HttpErrorKind::ResponseTooLarge;
-      res.error = "Response exceeds safety cap";
-      esp_http_client_close(client);
-      esp_http_client_cleanup(client);
-      return res;
-    }
-
-    res.body.clear();
-    if (contentLen > 0) {
-      res.body.reserve(static_cast<size_t>(contentLen));
-    }
-
-    auto buf = makeUniqueNoThrow<char[]>(2048);
-    if (!buf) {
-      res.statusCode = 0;
-      res.errorKind = HttpErrorKind::TransportOther;
-      res.espErr = ESP_ERR_NO_MEM;
-      res.error = "Out of memory reading response";
-      esp_http_client_close(client);
-      esp_http_client_cleanup(client);
-      return res;
-    }
-
-    bool overflow = false;
-    bool readErr = false;
-    while (true) {
-      const int n = esp_http_client_read(client, buf.get(), 2048);
-      if (n < 0) {
-        readErr = true;
-        classifyTransportFailure(client, ESP_ERR_HTTP_READ_TIMEOUT, res);
-        break;
-      }
-      if (n == 0) break;
-      if (res.body.size() + static_cast<size_t>(n) > MAX_JSON_RESPONSE_BYTES) {
-        overflow = true;
-        res.errorKind = HttpErrorKind::ResponseTooLarge;
-        res.error = "Response exceeded 256 KB limit";
-        break;
-      }
-      res.body.append(buf.get(), static_cast<size_t>(n));
-    }
-
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
-
     if (overflow || readErr) {
-      res.body.clear();
+      std::string().swap(res.body);
       res.statusCode = 0;
-    } else if (!res.ok() && res.error.empty()) {
-      res.errorKind = HttpErrorKind::HttpStatus;
-      res.error = "HTTP " + std::to_string(res.statusCode);
+    } else {
+      if (psramStage && psramStageLen > 0) {
+        res.body.assign(reinterpret_cast<const char*>(psramStage), psramStageLen);
+      }
+      if (!res.ok() && res.error.empty()) {
+        res.errorKind = HttpErrorKind::HttpStatus;
+        res.error = "HTTP " + std::to_string(res.statusCode);
+      }
     }
     return res;
   }
@@ -526,7 +609,7 @@ bool ReadBookYClient::downloadFileResumable(const std::string& httpsUrl, const s
     rbyDlLog("[RBY-DL] status=%d contentLen=%lld", status, static_cast<long long>(contentLen));
 
     if (contentLen < 0 || status < 100 || status >= 600) {
-      errorOut = "Download interrupted — connection failed (resumable)";
+      errorOut = "Download interrupted - connection failed (resumable)";
       esp_http_client_close(client);
       esp_http_client_cleanup(client);
       return false;

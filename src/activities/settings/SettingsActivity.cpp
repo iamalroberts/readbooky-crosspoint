@@ -30,7 +30,11 @@
 #include "LanguageSelectActivity.h"
 #include "MappedInputManager.h"
 #include "OpdsServerListActivity.h"
+#ifdef ENABLE_READBOOKY
+#include "activities/readbooky/ReadBookYOtaActivity.h"
+#else
 #include "OtaUpdateActivity.h"
+#endif
 #include "SdCardFontSystem.h"
 #include "SdFirmwareUpdateActivity.h"
 #include "SettingsList.h"
@@ -476,7 +480,11 @@ void SettingsActivity::toggleSelectedSetting() {
         break;
       }
       case SettingAction::CheckForUpdates:
+#ifdef ENABLE_READBOOKY
+        startActivityForResult(std::make_unique<readbooky::ReadBookYOtaActivity>(renderer, mappedInput), resultHandler);
+#else
         startActivityForResult(std::make_unique<OtaUpdateActivity>(renderer, mappedInput), resultHandler);
+#endif
         break;
       case SettingAction::SdFirmwareUpdate:
         startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput), resultHandler);

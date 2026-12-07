@@ -1,5 +1,7 @@
 #pragma once
 
+#include <HalMemory.h>
+
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -52,6 +54,9 @@ class ReadBookYAuth {
   bool loadRefreshTokenLocked(std::string& refreshTokenOut) const;
   bool saveIdentityLocked();
   std::string ensureDeviceIdLocked();
+  void storeRamIdTokenLocked(const char* data, size_t len);
+  bool copyRamIdTokenLocked(std::string& out) const;
+  void clearRamIdTokenLocked();
 
   static bool wrapRefreshToken(const std::string& plaintext, std::string& blobOut);
   static bool unwrapRefreshToken(const std::string& blob, std::string& plaintextOut);
@@ -60,8 +65,10 @@ class ReadBookYAuth {
   bool initialized_ = false;
   ReadBookYSession session_;
 
-  // Short-lived ID token lives strictly in RAM (never written to NVS or SD).
-  std::string ramIdToken_;
+  // Short-lived ID token lives strictly in RAM (PSRAM-backed on X4 Pro so it never fragments internal DRAM).
+  HalMemory::PsramBuffer ramIdTokenPsram_;
+  size_t ramIdTokenLen_ = 0;
+  std::string ramIdTokenFallback_;
   int64_t ramIdTokenExpiryEpochSec_ = 0;
 };
 

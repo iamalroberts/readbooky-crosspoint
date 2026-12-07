@@ -34,6 +34,8 @@ class ReadBookYSync {
   bool fetchDictionaries(std::vector<ReadBookYDictionaryPack>& outPacks, std::string& errorOut);
   bool installDictionaryPack(const ReadBookYDictionaryPack& pack, std::string& errorOut,
                              const DownloadProgressCallback& onProgress = nullptr);
+  bool loadInstalledDictionary(ReadBookYInstalledDictionary& outInfo) const;
+  bool isDictionaryPackCurrent(const ReadBookYDictionaryPack& pack) const;
 
   // Local-first reading position & PAGE_SPEC.md trusted-position tracking
   // navigationReason: "sequential" | "jump" | "toc" | "search" | "bookmark" | "footnote" | "external" | "manual_override"

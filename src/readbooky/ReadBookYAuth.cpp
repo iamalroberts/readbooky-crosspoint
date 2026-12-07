@@ -21,8 +21,10 @@
 #include <cstdio>
 #include <cstring>
 
+#include "CrossPointSettings.h"
 #include "ReadBookYClient.h"
 #include "ReadBookYConfig.h"
+#include "ReadBookYJsonAlloc.h"
 #include "ReadBookYStorage.h"
 
 namespace readbooky {
@@ -51,7 +53,7 @@ void rbyAuthLog(const char* fmt, ...) {
 bool isFirebaseAuthRejection(const std::string& responseBody, std::string& codeOut) {
   codeOut.clear();
   if (responseBody.empty()) return false;
-  JsonDocument errDoc;
+  JsonDocument errDoc(&PsramJsonAllocator::instance());
   if (deserializeJson(errDoc, responseBody)) return false;
 
   std::string msg = errDoc["error"]["message"] | "";
@@ -100,8 +102,47 @@ void ReadBookYAuth::secureScrub(std::string& s) {
       p[i] = 0;
     }
   }
-  s.clear();
-  s.shrink_to_fit();
+  // Under -fno-exceptions, std::string::shrink_to_fit() is a no-op in libstdc++;
+  // swapping with an empty string deterministically releases heap capacity.
+  std::string().swap(s);
+}
+
+void ReadBookYAuth::clearRamIdTokenLocked() {
+  if (ramIdTokenPsram_ && ramIdTokenLen_ > 0) {
+    volatile uint8_t* p = ramIdTokenPsram_.get();
+    for (size_t i = 0; i < ramIdTokenLen_; ++i) {
+      p[i] = 0;
+    }
+  }
+  ramIdTokenPsram_.reset();
+  ramIdTokenLen_ = 0;
+  secureScrub(ramIdTokenFallback_);
+}
+
+void ReadBookYAuth::storeRamIdTokenLocked(const char* data, const size_t len) {
+  clearRamIdTokenLocked();
+  if (!data || len == 0) return;
+  auto buf = HalMemory::allocatePsram(len);
+  if (buf) {
+    memcpy(buf.get(), data, len);
+    ramIdTokenPsram_ = std::move(buf);
+    ramIdTokenLen_ = len;
+  } else {
+    ramIdTokenFallback_.assign(data, len);
+  }
+}
+
+bool ReadBookYAuth::copyRamIdTokenLocked(std::string& out) const {
+  out.clear();
+  if (ramIdTokenPsram_ && ramIdTokenLen_ > 0) {
+    out.assign(reinterpret_cast<const char*>(ramIdTokenPsram_.get()), ramIdTokenLen_);
+    return true;
+  }
+  if (!ramIdTokenFallback_.empty()) {
+    out = ramIdTokenFallback_;
+    return true;
+  }
+  return false;
 }
 
 void ReadBookYAuth::begin() {
@@ -306,86 +347,93 @@ bool ReadBookYAuth::signIn(const std::string& email, std::string& passwordInOut,
     return false;
   }
 
-  JsonDocument reqDoc;
-  reqDoc["email"] = email;
-  reqDoc["password"] = passwordInOut;
-  reqDoc["returnSecureToken"] = true;
-
-  std::string reqBody;
-  serializeJson(reqDoc, reqBody);
-  reqDoc.clear();
-  // Scrub caller's plaintext password immediately before even waiting on network
-  secureScrub(passwordInOut);
-
-  const HttpResponse res = ReadBookYClient::postJson(READBOOKY_AUTH_SIGNIN_URL, reqBody);
-  // Scrub serialized request body containing password immediately after send
-  secureScrub(reqBody);
-
-  if (!res.ok()) {
-    JsonDocument errDoc;
-    if (!res.body.empty() && !deserializeJson(errDoc, res.body)) {
-      const std::string msg = errDoc["error"]["message"] | "";
-      if (msg == "INVALID_LOGIN_CREDENTIALS" || msg == "INVALID_PASSWORD" || msg == "EMAIL_NOT_FOUND") {
-        errorOut = "Invalid email or password";
-      } else if (msg == "TOO_MANY_ATTEMPTS_TRY_LATER") {
-        errorOut = "Too many attempts; try later";
-      } else if (!msg.empty()) {
-        errorOut = msg;
-      }
-    }
-    if (errorOut.empty()) {
-      if (res.isTransportFailure()) {
-        errorOut = "Can't reach ReadBooky right now.";
-      } else {
-        errorOut = res.error.empty() ? "Sign-in failed" : res.error;
-      }
-    }
-    return false;
-  }
-
-  JsonDocument respDoc;
-  if (deserializeJson(respDoc, res.body)) {
-    errorOut = "Invalid auth response";
-    return false;
-  }
-
-  std::string idToken = respDoc["idToken"] | "";
-  std::string refreshToken = respDoc["refreshToken"] | "";
-  const std::string uid = respDoc["localId"] | "";
-  const std::string respEmail = respDoc["email"] | email;
-  const std::string dname = respDoc["displayName"] | "";
-  const int64_t expiresIn = atoll(respDoc["expiresIn"] | "3600");
-
-  if (idToken.empty() || refreshToken.empty() || uid.empty()) {
-    secureScrub(idToken);
-    secureScrub(refreshToken);
-    errorOut = "Incomplete auth response";
-    return false;
-  }
-
+  // Keep all sign-in HTTP/JSON allocations inside an explicit scope so they are completely
+  // freed before registerDevice() opens the subsequent readbooky.social TLS connection.
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ensureDeviceIdLocked();
-    session_.uid = uid;
-    session_.email = respEmail;
-    session_.displayName = dname.empty() ? respEmail : dname;
-    session_.signedIn = true;
+    std::string reqBody;
+    {
+      JsonDocument reqDoc(&PsramJsonAllocator::instance());
+      reqDoc["email"] = email;
+      reqDoc["password"] = passwordInOut;
+      reqDoc["returnSecureToken"] = true;
+      serializeJson(reqDoc, reqBody);
+    }
+    // Scrub caller's plaintext password immediately before even waiting on network
+    secureScrub(passwordInOut);
 
-    // Persist ONLY wrapped refresh token + identity in NVS. ID token stays strictly in RAM!
-    const bool savedTok = saveRefreshTokenLocked(refreshToken);
-    const bool savedId = saveIdentityLocked();
-    secureScrub(refreshToken);
+    HttpResponse res = ReadBookYClient::postJson(READBOOKY_AUTH_SIGNIN_URL, reqBody);
+    // Scrub serialized request body containing password immediately after send
+    secureScrub(reqBody);
 
-    if (!savedTok || !savedId) {
-      secureScrub(idToken);
-      session_.signedIn = false;
-      errorOut = "Failed saving session to NVS";
+    if (!res.ok()) {
+      JsonDocument errDoc(&PsramJsonAllocator::instance());
+      if (!res.body.empty() && !deserializeJson(errDoc, res.body)) {
+        const std::string msg = errDoc["error"]["message"] | "";
+        if (msg == "INVALID_LOGIN_CREDENTIALS" || msg == "INVALID_PASSWORD" || msg == "EMAIL_NOT_FOUND") {
+          errorOut = "Invalid email or password";
+        } else if (msg == "TOO_MANY_ATTEMPTS_TRY_LATER") {
+          errorOut = "Too many attempts; try later";
+        } else if (!msg.empty()) {
+          errorOut = msg;
+        }
+      }
+      secureScrub(res.body);
+      if (errorOut.empty()) {
+        if (res.isTransportFailure()) {
+          errorOut = "Can't reach ReadBooky right now.";
+        } else {
+          errorOut = res.error.empty() ? "Sign-in failed" : res.error;
+        }
+      }
       return false;
     }
 
-    ramIdToken_ = std::move(idToken);
-    const int64_t nowSec = trustedtime::trustedNow();
-    ramIdTokenExpiryEpochSec_ = nowSec + (expiresIn > 120 ? expiresIn : 3600);
+    JsonDocument respDoc(&PsramJsonAllocator::instance());
+    const bool parseFailed = static_cast<bool>(deserializeJson(respDoc, res.body));
+    secureScrub(res.body);
+    if (parseFailed) {
+      errorOut = "Invalid auth response";
+      return false;
+    }
+
+    const char* idTokenPtr = respDoc["idToken"] | "";
+    const size_t idTokenLen = strlen(idTokenPtr);
+    std::string refreshToken = respDoc["refreshToken"] | "";
+    const std::string uid = respDoc["localId"] | "";
+    const std::string respEmail = respDoc["email"] | email;
+    const std::string dname = respDoc["displayName"] | "";
+    const int64_t expiresIn = atoll(respDoc["expiresIn"] | "3600");
+
+    if (idTokenLen == 0 || refreshToken.empty() || uid.empty()) {
+      secureScrub(refreshToken);
+      errorOut = "Incomplete auth response";
+      return false;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ensureDeviceIdLocked();
+      session_.uid = uid;
+      session_.email = respEmail;
+      session_.displayName = dname.empty() ? respEmail : dname;
+      session_.signedIn = true;
+
+      // Persist ONLY wrapped refresh token + identity in NVS. ID token stays strictly in RAM (PSRAM-backed).
+      const bool savedTok = saveRefreshTokenLocked(refreshToken);
+      const bool savedId = saveIdentityLocked();
+      secureScrub(refreshToken);
+
+      if (!savedTok || !savedId) {
+        clearRamIdTokenLocked();
+        session_.signedIn = false;
+        errorOut = "Failed saving session to NVS";
+        return false;
+      }
+
+      storeRamIdTokenLocked(idTokenPtr, idTokenLen);
+      const int64_t nowSec = trustedtime::trustedNow();
+      ramIdTokenExpiryEpochSec_ = nowSec + (expiresIn > 120 ? expiresIn : 3600);
+    }
   }
 
   // Register device and fetch authoritative ReadBookY profile displayName + color
@@ -400,7 +448,6 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
   idTokenOut.clear();
   errorOut.clear();
 
-  std::string refreshToken;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!session_.signedIn || session_.uid.empty()) {
@@ -408,166 +455,198 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
       return false;
     }
     const int64_t nowSec = trustedtime::trustedNow();
-    if (!ramIdToken_.empty() && nowSec > 0 && ramIdTokenExpiryEpochSec_ > nowSec + ID_TOKEN_REFRESH_MARGIN_SEC) {
-      idTokenOut = ramIdToken_;
-      return true;
-    }
-    if (!loadRefreshTokenLocked(refreshToken)) {
-      errorOut = "Refresh token missing; please sign in again";
-      return false;
+    if ((ramIdTokenLen_ > 0 || !ramIdTokenFallback_.empty()) && nowSec > 0 &&
+        ramIdTokenExpiryEpochSec_ > nowSec + ID_TOKEN_REFRESH_MARGIN_SEC) {
+      return copyRamIdTokenLocked(idTokenOut);
     }
   }
 
-  JsonDocument reqDoc;
-  reqDoc["grant_type"] = "refresh_token";
-  reqDoc["refresh_token"] = refreshToken;
-  std::string reqBody;
-  serializeJson(reqDoc, reqBody);
-  reqDoc.clear();
-
-  HttpResponse res;
-  for (int attempt = 1; attempt <= REFRESH_MAX_ATTEMPTS; ++attempt) {
-    const bool wifiConnected = (WiFi.status() == WL_CONNECTED);
-    const int rssi = wifiConnected ? WiFi.RSSI() : 0;
-    const auto heap = HalMemory::getInternalHeap();
-
-    rbyAuthLog("[RBY-AUTH] refresh attempt %d/%d", attempt, REFRESH_MAX_ATTEMPTS);
-    rbyAuthLog("[RBY-AUTH] host=securetoken.googleapis.com");
-    rbyAuthLog("[RBY-AUTH] wifiConnected=%s", wifiConnected ? "true" : "false");
-    rbyAuthLog("[RBY-AUTH] RSSI=%d", rssi);
-    rbyAuthLog("[RBY-AUTH] freeHeap=%zu", heap.freeBytes);
-    rbyAuthLog("[RBY-AUTH] largestBlock=%zu", heap.largestBlockBytes);
-
-    if (!wifiConnected) {
-      res = {};
-      res.errorKind = HttpErrorKind::NoWifi;
-      res.error = "Wi-Fi not connected";
-      rbyAuthLog("[RBY-AUTH] open=NO_WIFI");
-      break;
+  // Execute the entire Firebase token refresh inside an explicit scope so every temporary
+  // request body, response body, JsonDocument, and token string is deterministically scrubbed
+  // and destroyed BEFORE the caller opens the next TLS connection to readbooky.social.
+  {
+    std::string refreshToken;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!loadRefreshTokenLocked(refreshToken)) {
+        errorOut = "Refresh token missing; please sign in again";
+        return false;
+      }
     }
 
-    res = ReadBookYClient::postJson(READBOOKY_AUTH_REFRESH_URL, reqBody);
-
-    if (res.espErr != 0) {
-      rbyAuthLog("[RBY-AUTH] open=%s (errno=%d tlsErr=0x%x certFlags=0x%x)",
-                 esp_err_to_name(static_cast<esp_err_t>(res.espErr)), res.sockErrno, res.tlsErr, res.tlsCertFlags);
-    } else if (res.isHttpResponse()) {
-      rbyAuthLog("[RBY-AUTH] open=ESP_OK httpStatus=%d", res.statusCode);
-    } else {
-      rbyAuthLog("[RBY-AUTH] open=ESP_FAIL kind=%u", static_cast<unsigned>(res.errorKind));
+    std::string reqBody;
+    {
+      JsonDocument reqDoc(&PsramJsonAllocator::instance());
+      reqDoc["grant_type"] = "refresh_token";
+      reqDoc["refresh_token"] = refreshToken;
+      serializeJson(reqDoc, reqBody);
     }
 
-    if (res.ok()) {
-      break;
-    }
+    HttpResponse res;
+    for (int attempt = 1; attempt <= REFRESH_MAX_ATTEMPTS; ++attempt) {
+      const bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+      const int rssi = wifiConnected ? WiFi.RSSI() : 0;
+      const auto heap = HalMemory::getInternalHeap();
 
-    // Never retry client-side auth rejections (400/401/403) or non-transient security/clock errors
-    if (res.isHttpResponse() && res.statusCode >= 400 && res.statusCode < 500) {
-      break;
-    }
-    if (res.errorKind == HttpErrorKind::ClockNotSynced || res.errorKind == HttpErrorKind::SecurityBlocked) {
-      break;
-    }
+      rbyAuthLog("[RBY-AUTH] refresh attempt %d/%d", attempt, REFRESH_MAX_ATTEMPTS);
+      rbyAuthLog("[RBY-AUTH] host=securetoken.googleapis.com");
+      rbyAuthLog("[RBY-AUTH] wifiConnected=%s", wifiConnected ? "true" : "false");
+      rbyAuthLog("[RBY-AUTH] RSSI=%d", rssi);
+      rbyAuthLog("[RBY-AUTH] freeHeap=%zu", heap.freeBytes);
+      rbyAuthLog("[RBY-AUTH] largestBlock=%zu", heap.largestBlockBytes);
 
-    // Retry transient transport/5xx failures with bounded backoff (1s, then 2s) while Wi-Fi remains connected
-    if (attempt < REFRESH_MAX_ATTEMPTS && (res.isTransportFailure() || res.statusCode >= 500) &&
-        WiFi.status() == WL_CONNECTED) {
-      vTaskDelay(pdMS_TO_TICKS(REFRESH_BACKOFF_MS[attempt - 1]));
-    } else {
-      break;
-    }
-  }
-  secureScrub(reqBody);
+      if (!wifiConnected) {
+        res = {};
+        res.errorKind = HttpErrorKind::NoWifi;
+        res.error = "Wi-Fi not connected";
+        rbyAuthLog("[RBY-AUTH] open=NO_WIFI");
+        break;
+      }
 
-  if (!res.ok()) {
-    secureScrub(refreshToken);
+      res = ReadBookYClient::postJson(READBOOKY_AUTH_REFRESH_URL, reqBody);
 
-    // Only treat real HTTP 400/401/403 with Firebase auth rejection codes as requiring re-sign-in.
-    // Network/transport failures ALWAYS preserve the existing refresh token and signed-in session.
-    if (res.isHttpResponse() && (res.statusCode == 400 || res.statusCode == 401 || res.statusCode == 403)) {
-      std::string fbErrCode;
-      if (isFirebaseAuthRejection(res.body, fbErrCode)) {
-        rbyAuthLog("[RBY-AUTH] rejected code=%s", fbErrCode.c_str());
-        errorOut = "Session expired; please sign in again.";
+      if (res.espErr != 0) {
+        rbyAuthLog("[RBY-AUTH] open=%s (errno=%d tlsErr=0x%x certFlags=0x%x)",
+                   esp_err_to_name(static_cast<esp_err_t>(res.espErr)), res.sockErrno, res.tlsErr, res.tlsCertFlags);
+      } else if (res.isHttpResponse()) {
+        rbyAuthLog("[RBY-AUTH] open=ESP_OK httpStatus=%d", res.statusCode);
       } else {
-        errorOut = "Can't verify account right now (HTTP " + std::to_string(res.statusCode) +
+        rbyAuthLog("[RBY-AUTH] open=ESP_FAIL kind=%u", static_cast<unsigned>(res.errorKind));
+      }
+
+      if (res.ok()) {
+        break;
+      }
+
+      // Never retry client-side auth rejections (400/401/403) or non-transient security/clock errors
+      if (res.isHttpResponse() && res.statusCode >= 400 && res.statusCode < 500) {
+        break;
+      }
+      if (res.errorKind == HttpErrorKind::ClockNotSynced || res.errorKind == HttpErrorKind::SecurityBlocked) {
+        break;
+      }
+
+      // Retry transient transport/5xx failures with bounded backoff (1s, then 2s) while Wi-Fi remains connected
+      if (attempt < REFRESH_MAX_ATTEMPTS && (res.isTransportFailure() || res.statusCode >= 500) &&
+          WiFi.status() == WL_CONNECTED) {
+        secureScrub(res.body);
+        vTaskDelay(pdMS_TO_TICKS(REFRESH_BACKOFF_MS[attempt - 1]));
+      } else {
+        break;
+      }
+    }
+    secureScrub(reqBody);
+
+    if (!res.ok()) {
+      secureScrub(refreshToken);
+
+      // Only treat real HTTP 400/401/403 with Firebase auth rejection codes as requiring re-sign-in.
+      // Network/transport failures ALWAYS preserve the existing refresh token and signed-in session.
+      if (res.isHttpResponse() && (res.statusCode == 400 || res.statusCode == 401 || res.statusCode == 403)) {
+        std::string fbErrCode;
+        if (isFirebaseAuthRejection(res.body, fbErrCode)) {
+          rbyAuthLog("[RBY-AUTH] rejected code=%s", fbErrCode.c_str());
+          errorOut = "Session expired; please sign in again.";
+        } else {
+          errorOut = "Can't verify account right now (HTTP " + std::to_string(res.statusCode) +
+                     "). Your account is still signed in.";
+        }
+      } else if (res.errorKind == HttpErrorKind::ClockNotSynced) {
+        errorOut = "Clock not synced for secure sign-in. Your account is still signed in.";
+      } else if (res.errorKind == HttpErrorKind::NoWifi) {
+        errorOut = "Wi-Fi not connected. Your account is still signed in.";
+      } else if (res.isTransportFailure() || !res.isHttpResponse()) {
+        errorOut = "Can't reach ReadBooky right now. Your account is still signed in.";
+      } else {
+        errorOut = "ReadBooky temporarily unavailable (HTTP " + std::to_string(res.statusCode) +
                    "). Your account is still signed in.";
       }
-    } else if (res.errorKind == HttpErrorKind::ClockNotSynced) {
-      errorOut = "Clock not synced for secure sign-in. Your account is still signed in.";
-    } else if (res.errorKind == HttpErrorKind::NoWifi) {
-      errorOut = "Wi-Fi not connected. Your account is still signed in.";
-    } else if (res.isTransportFailure() || !res.isHttpResponse()) {
-      errorOut = "Can't reach ReadBooky right now. Your account is still signed in.";
-    } else {
-      errorOut = "ReadBooky temporarily unavailable (HTTP " + std::to_string(res.statusCode) +
-                 "). Your account is still signed in.";
+      secureScrub(res.body);
+      return false;
     }
-    return false;
-  }
 
-  JsonDocument respDoc;
-  if (deserializeJson(respDoc, res.body)) {
-    secureScrub(refreshToken);
-    errorOut = "Invalid token refresh response";
-    return false;
-  }
+    JsonDocument respDoc(&PsramJsonAllocator::instance());
+    const bool parseFailed = static_cast<bool>(deserializeJson(respDoc, res.body));
+    secureScrub(res.body);
+    if (parseFailed) {
+      secureScrub(refreshToken);
+      errorOut = "Invalid token refresh response";
+      return false;
+    }
 
-  std::string newIdToken = respDoc["id_token"] | "";
-  std::string newRefreshToken = respDoc["refresh_token"] | "";
-  const int64_t expiresIn = atoll(respDoc["expires_in"] | "3600");
+    const char* newIdPtr = respDoc["id_token"] | "";
+    const size_t newIdLen = strlen(newIdPtr);
+    std::string newRefreshToken = respDoc["refresh_token"] | "";
+    const int64_t expiresIn = atoll(respDoc["expires_in"] | "3600");
 
-  if (newIdToken.empty()) {
+    if (newIdLen == 0) {
+      secureScrub(refreshToken);
+      secureScrub(newRefreshToken);
+      errorOut = "Empty refreshed ID token";
+      return false;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      // Store refreshed ID token in PSRAM so it never fragments internal DRAM.
+      storeRamIdTokenLocked(newIdPtr, newIdLen);
+      const int64_t nowSec = trustedtime::trustedNow();
+      ramIdTokenExpiryEpochSec_ = nowSec + (expiresIn > 120 ? expiresIn : 3600);
+
+      // Avoid unnecessary NVS writes: only update NVS if Google rotated the refresh token!
+      if (!newRefreshToken.empty() && newRefreshToken != refreshToken) {
+        saveRefreshTokenLocked(newRefreshToken);
+      }
+    }
+
     secureScrub(refreshToken);
     secureScrub(newRefreshToken);
-    errorOut = "Empty refreshed ID token";
-    return false;
   }
 
+  // All refresh HTTP, TLS, JSON, and temporary auth allocations are now destroyed/freed.
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    ramIdToken_ = newIdToken;
-    const int64_t nowSec = trustedtime::trustedNow();
-    ramIdTokenExpiryEpochSec_ = nowSec + (expiresIn > 120 ? expiresIn : 3600);
-
-    // Avoid unnecessary NVS writes: only update NVS if Google rotated the refresh token!
-    if (!newRefreshToken.empty() && newRefreshToken != refreshToken) {
-      saveRefreshTokenLocked(newRefreshToken);
-    }
+    copyRamIdTokenLocked(idTokenOut);
   }
 
-  secureScrub(refreshToken);
-  secureScrub(newRefreshToken);
-  idTokenOut = std::move(newIdToken);
-  return true;
+  const auto postHeap = HalMemory::getInternalHeap();
+  rbyAuthLog("[RBY-AUTH] cleanup complete");
+  rbyAuthLog("[RBY-AUTH] freeHeap=%zu", postHeap.freeBytes);
+  rbyAuthLog("[RBY-AUTH] largestBlock=%zu", postHeap.largestBlockBytes);
+  return !idTokenOut.empty();
 }
 
 bool ReadBookYAuth::registerDevice(std::string& errorOut) {
   std::string idToken;
   if (!ensureIdToken(idToken, errorOut)) return false;
 
-  const std::string devId = deviceId();
-  JsonDocument reqDoc;
-  reqDoc["deviceId"] = devId;
-  reqDoc["deviceModel"] = DEVICE_MODEL;
-#ifdef CROSSPOINT_VERSION
-  reqDoc["firmwareVersion"] = CROSSPOINT_VERSION;
-#else
-  reqDoc["firmwareVersion"] = "2.0.0-readbooky";
-#endif
-  JsonArray caps = reqDoc["capabilities"].to<JsonArray>();
-  caps.add("highlights");
-  caps.add("comments");
-  caps.add("reactions");
-  caps.add("page_async");
-  caps.add("range_download");
-  caps.add("offline_dict");
-
   std::string reqBody;
-  serializeJson(reqDoc, reqBody);
+  {
+    const std::string devId = deviceId();
+    JsonDocument reqDoc(&PsramJsonAllocator::instance());
+    reqDoc["deviceId"] = devId;
+    reqDoc["deviceModel"] = DEVICE_MODEL;
+    reqDoc["firmwareVersion"] = READBOOKY_FIRMWARE_VERSION;
+    reqDoc["firmwareVersionCode"] = static_cast<int>(READBOOKY_FIRMWARE_VERSION_CODE);
+#ifdef CROSSPOINT_VERSION
+    reqDoc["crosspointBaseVersion"] = CROSSPOINT_VERSION;
+#endif
+    reqDoc["otaChannel"] = (SETTINGS.readbookyOtaChannel == 1) ? "beta" : "stable";
+    JsonArray caps = reqDoc["capabilities"].to<JsonArray>();
+    caps.add("highlights");
+    caps.add("comments");
+    caps.add("reactions");
+    caps.add("page_async");
+    caps.add("range_download");
+    caps.add("offline_dict");
+    caps.add("ota_v1");
+
+    serializeJson(reqDoc, reqBody);
+  }
 
   const std::string url = std::string(READBOOKY_API_BASE_URL) + "/devices/register";
-  const HttpResponse res = ReadBookYClient::postJson(url, reqBody, idToken);
+  HttpResponse res = ReadBookYClient::postJson(url, reqBody, idToken);
+  secureScrub(reqBody);
   secureScrub(idToken);
 
   if (!res.ok()) {
@@ -575,7 +654,7 @@ bool ReadBookYAuth::registerDevice(std::string& errorOut) {
     return false;
   }
 
-  JsonDocument respDoc;
+  JsonDocument respDoc(&PsramJsonAllocator::instance());
   if (!deserializeJson(respDoc, res.body)) {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string dname = respDoc["user"]["displayName"] | "";
@@ -597,7 +676,7 @@ bool ReadBookYAuth::registerDevice(std::string& errorOut) {
 void ReadBookYAuth::signOut(const bool clearCaches) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    secureScrub(ramIdToken_);
+    clearRamIdTokenLocked();
     ramIdTokenExpiryEpochSec_ = 0;
 
     nvs_handle_t handle;

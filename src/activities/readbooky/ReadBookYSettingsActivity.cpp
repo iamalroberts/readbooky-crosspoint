@@ -9,12 +9,16 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "ReadBookYLoginActivity.h"
+#include "ReadBookYSoftwareActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "readbooky/ReadBookYAuth.h"
+#include "readbooky/ReadBookYConfig.h"
+#include "readbooky/ReadBookYOta.h"
 #include "readbooky/ReadBookYOutbox.h"
 #include "readbooky/ReadBookYPage.h"
 #include "readbooky/ReadBookYSync.h"
+#include "util/DictionaryRegistry.h"
 
 namespace fui = freeink::ui;
 
@@ -23,13 +27,75 @@ namespace readbooky {
 namespace {
 constexpr int ROW_ACCOUNT = 0;
 constexpr int ROW_DEVICE = 1;
-constexpr int ROW_SYNC_NOW = 2;
-constexpr int ROW_OUTBOX = 3;
-constexpr int ROW_REJECTED = 4;
-constexpr int ROW_SYNC_SLEEP = 5;
-constexpr int ROW_DICTIONARY = 6;
-constexpr int ROW_SIGN_OUT = 7;
-constexpr int ROW_COUNT = 8;
+constexpr int ROW_SOFTWARE = 2;
+constexpr int ROW_SYNC_NOW = 3;
+constexpr int ROW_OUTBOX = 4;
+constexpr int ROW_REJECTED = 5;
+constexpr int ROW_SYNC_SLEEP = 6;
+constexpr int ROW_DICTIONARY = 7;
+constexpr int ROW_SIGN_OUT = 8;
+constexpr int ROW_COUNT = 9;
+
+std::string formatDictSizeMb(const uint64_t bytes) {
+  char buf[24];
+  const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+  snprintf(buf, sizeof(buf), "%.1f MB", mb);
+  return buf;
+}
+
+// Normalizes dialog text to plain printable ASCII + '\n' so CrossPoint's
+// built-in e-ink UI fonts never render missing-glyph replacement boxes.
+std::string sanitizeUiAscii(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size();) {
+    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (c == '\r') {
+      ++i;
+      continue;
+    }
+    if (c == '\n' || (c >= 0x20 && c <= 0x7E)) {
+      out.push_back(static_cast<char>(c));
+      ++i;
+      continue;
+    }
+    // Map common UTF-8 punctuation/separators to plain ASCII equivalents
+    if (c == 0xC2 && i + 1 < raw.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      if (c1 == 0xB7) {  // U+00B7 middle dot
+        out.push_back('-');
+      } else if (c1 == 0xA0) {  // U+00A0 NBSP
+        out.push_back(' ');
+      }
+      i += 2;
+      continue;
+    }
+    if (c == 0xE2 && i + 2 < raw.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+      if (c1 == 0x80 && (c2 == 0x93 || c2 == 0x94 || c2 == 0xA2)) {  // en-dash, em-dash, bullet
+        out.push_back('-');
+      } else if (c1 == 0x80 && c2 == 0xA6) {  // ellipsis
+        out += "...";
+      } else if (c1 == 0x86 && c2 == 0x92) {  // right arrow
+        out += "->";
+      }
+      i += 3;
+      continue;
+    }
+    // Skip any other multi-byte UTF-8 sequence cleanly
+    if ((c & 0xE0) == 0xC0) {
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      i += 4;
+    } else {
+      ++i;
+    }
+  }
+  return out;
+}
 }  // namespace
 
 ReadBookYSettingsActivity::ReadBookYSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -53,19 +119,36 @@ bool ReadBookYSettingsActivity::handleCustomInput() {
 
 void ReadBookYSettingsActivity::rebuildRows() {
   const auto sess = READBOOKY_AUTH.session();
+  OtaReleaseManifest pendingUpdate;
+  const bool hasUpdate = READBOOKY_OTA.hasPendingPrompt(pendingUpdate);
+
   rowValues_[ROW_ACCOUNT] = sess.signedIn ? (sess.email.empty() ? sess.uid : sess.email) : "Tap to sign in";
   rowValues_[ROW_DEVICE] = sess.deviceId.empty() ? DEVICE_MODEL : (sess.deviceId + " (X4 Pro)");
+  rowValues_[ROW_SOFTWARE] = hasUpdate ? ("Update v" + pendingUpdate.version) : ("v" + std::string(READBOOKY_FIRMWARE_VERSION));
   rowValues_[ROW_SYNC_NOW] = READBOOKY_SYNC.statusSummary();
   rowValues_[ROW_OUTBOX] = std::to_string(READBOOKY_OUTBOX.pendingCount()) + " ops, " +
                            std::to_string(READBOOKY_PAGE.totalQueuedOfflineCount()) + " Page";
   rowValues_[ROW_REJECTED] = std::to_string(READBOOKY_OUTBOX.rejectedCount()) + " items";
   rowValues_[ROW_SYNC_SLEEP] = SETTINGS.readbookySyncOnSleep ? "On" : "Off";
-  rowValues_[ROW_DICTIONARY] = SETTINGS.dictionaryName[0] != '\0' ? SETTINGS.dictionaryName : "Install StarDict";
+  ReadBookYInstalledDictionary installedDict;
+  if (READBOOKY_SYNC.loadInstalledDictionary(installedDict)) {
+    const std::string label = sanitizeUiAscii(installedDict.shortName.empty() ? installedDict.folderName
+                                                                              : installedDict.shortName);
+    rowValues_[ROW_DICTIONARY] = label + " installed";
+  } else if (SETTINGS.dictionaryName[0] != '\0') {
+    std::string resolved;
+    rowValues_[ROW_DICTIONARY] = DictionaryRegistry::resolveBasePath(SETTINGS.dictionaryName, resolved)
+                                     ? std::string(SETTINGS.dictionaryName)
+                                     : "Install StarDict";
+  } else {
+    rowValues_[ROW_DICTIONARY] = "Install StarDict";
+  }
   rowValues_[ROW_SIGN_OUT] = "Remove device tokens";
 
   const char* labels[ROW_COUNT] = {
-      "Account",           "Device ID",         "Sync Now",           "Pending Queue",
-      "Failed Sync Items", "Sync Before Sleep", "Offline Dictionary", "Sign Out",
+      "Account",           "Device ID",         "Software",           "Sync Now",
+      "Pending Queue",     "Failed Sync Items", "Sync Before Sleep",  "Offline Dictionary",
+      "Sign Out",
   };
   for (int i = 0; i < ROW_COUNT; ++i) {
     rowItems_[i] = {};
@@ -186,10 +269,15 @@ void ReadBookYSettingsActivity::runDictionaryInstaller() {
   }
 
   const auto& pack = fetchedDicts_[0];
-  std::string msg = pack.name + " (" + pack.license + ")\n" + pack.attribution;
-  const char* opts[] = {"Install", "Cancel"};
-  popup_.showMessage("Install Dictionary?", msg.c_str(), opts, 2, 0, [this](const int idx) {
-    if (idx != 0 || fetchedDicts_.empty()) return;
+  const std::string sizeStr = formatDictSizeMb(pack.totalBytes);
+  ReadBookYInstalledDictionary installed;
+  const bool hasInstalled = READBOOKY_SYNC.loadInstalledDictionary(installed);
+  const bool alreadyCurrent = hasInstalled && installed.id == pack.id && installed.version == pack.version;
+  const bool isUpdate = hasInstalled && installed.id == pack.id && installed.version != pack.version;
+
+  auto startDownloadAndInstall = [this]() {
+    if (fetchedDicts_.empty()) return;
+    const auto packCopy = fetchedDicts_[0];
     Rect popupRect;
     {
       RenderLock lock;
@@ -198,17 +286,51 @@ void ReadBookYSettingsActivity::runDictionaryInstaller() {
     }
     std::string dlErr;
     const bool ok = READBOOKY_SYNC.installDictionaryPack(
-        fetchedDicts_[0], dlErr, [this, popupRect](uint64_t done, uint64_t total) {
+        packCopy, dlErr, [this, popupRect](uint64_t done, uint64_t total) {
           if (total > 0) {
             RenderLock lock;
             GUI.fillPopupProgress(renderer, popupRect, static_cast<int>((done * 100ULL) / total));
           }
         });
     const char* okOpts[] = {"OK"};
-    popup_.showMessage(ok ? "Dictionary Installed" : "Install Failed",
-                       ok ? "StarDict pack verified and enabled." : dlErr.c_str(), okOpts, 1, 0, [](int) {});
+    const std::string shortLabel = sanitizeUiAscii(packCopy.shortName.empty() ? packCopy.name : packCopy.shortName);
+    const std::string doneMsg = shortLabel + " " + sanitizeUiAscii(packCopy.version) +
+                                " verified and enabled.\nSelect a word while reading and choose Look Up to use offline.";
+    const std::string safeErr = sanitizeUiAscii(dlErr);
+    popup_.showMessage(ok ? "Dictionary Ready" : "Install Failed", ok ? doneMsg.c_str() : safeErr.c_str(), okOpts, 1, 0,
+                       [](int) {});
     requestUpdate();
-  });
+  };
+
+  const std::string displayName = sanitizeUiAscii(pack.name);
+  const std::string displayVersion = sanitizeUiAscii(pack.version);
+  const std::string displayLicense = sanitizeUiAscii(pack.license);
+
+  if (alreadyCurrent) {
+    std::string msg = displayName + "\n\nVersion: " + displayVersion + " (installed)\nDownload: ~" + sizeStr +
+                      "\nLicense: " + displayLicense;
+    const char* opts[] = {"OK", "Reinstall"};
+    popup_.showMessage("Dictionary Up to Date", msg.c_str(), opts, 2, 0,
+                       [startDownloadAndInstall](const int idx) {
+                         if (idx == 1) startDownloadAndInstall();
+                       });
+  } else if (isUpdate) {
+    std::string msg = displayName + "\n\nInstalled: " + sanitizeUiAscii(installed.version) + "\nNew Version: " +
+                      displayVersion + "\nDownload: ~" + sizeStr + "\nLicense: " + displayLicense;
+    const char* opts[] = {"Update", "Cancel"};
+    popup_.showMessage("Update Dictionary?", msg.c_str(), opts, 2, 0,
+                       [startDownloadAndInstall](const int idx) {
+                         if (idx == 0) startDownloadAndInstall();
+                       });
+  } else {
+    std::string msg = displayName + "\n\nVersion: " + displayVersion + "\nDownload: ~" + sizeStr +
+                      "\nLicense: " + displayLicense;
+    const char* opts[] = {"Install", "Cancel"};
+    popup_.showMessage("Install Dictionary?", msg.c_str(), opts, 2, 0,
+                       [startDownloadAndInstall](const int idx) {
+                         if (idx == 0) startDownloadAndInstall();
+                       });
+  }
   requestUpdate();
 }
 
@@ -218,6 +340,9 @@ void ReadBookYSettingsActivity::activateIndex(const int index) {
 
   if (index == ROW_ACCOUNT) {
     startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                           [this](const ActivityResult&) { requestUpdate(); });
+  } else if (index == ROW_SOFTWARE) {
+    startActivityForResult(std::make_unique<ReadBookYSoftwareActivity>(renderer, mappedInput),
                            [this](const ActivityResult&) { requestUpdate(); });
   } else if (index == ROW_SYNC_NOW) {
     runManualSync();

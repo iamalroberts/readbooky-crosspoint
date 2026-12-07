@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ReadBookYConfig.h"
@@ -154,6 +155,7 @@ struct ReadBookYBookCache {
   std::string editionId;
   ReadBookYSyncCursor cursor;
   ReadBookYPosition position;
+  std::vector<std::pair<std::string, std::string>> participants;
   std::vector<ReadBookYAnchor> anchors;
   std::vector<ReadBookYHighlight> highlights;
   std::vector<ReadBookYComment> comments;
@@ -218,13 +220,31 @@ struct ReadBookYDictionaryFile {
 
 struct ReadBookYDictionaryPack {
   std::string id;
+  std::string folderName;
+  std::string stem;
   std::string name;
+  std::string shortName;
   std::string language;
   std::string version;
+  std::string source;
+  std::string sourceUrl;
   std::string license;
   std::string attribution;
   uint64_t totalBytes = 0;
   std::vector<ReadBookYDictionaryFile> files;
+};
+
+struct ReadBookYInstalledDictionary {
+  std::string id;
+  std::string folderName;
+  std::string stem;
+  std::string name;
+  std::string shortName;
+  std::string version;
+  std::string license;
+  std::string attribution;
+  uint64_t totalBytes = 0;
+  int64_t installedAtMs = 0;
 };
 
 }  // namespace readbooky

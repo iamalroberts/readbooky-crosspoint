@@ -55,6 +55,7 @@
 #include "activities/network/WifiSelectionActivity.h"
 #ifdef ENABLE_READBOOKY
 #include "activities/readbooky/ReadBookYDiscussionActivity.h"
+#include "activities/readbooky/ReadBookYNotebookActivity.h"
 #include "activities/readbooky/ReadBookYPageActivity.h"
 #include "activities/readbooky/ReadBookYPageHistoryActivity.h"
 #include "readbooky/ReadBookYAnchors.h"
@@ -1494,6 +1495,10 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       break;
     }
 #ifdef ENABLE_READBOOKY
+    case EpubReaderMenuActivity::MenuAction::READBOOKY_NOTEBOOK: {
+      openReadBookYNotebook();
+      break;
+    }
     case EpubReaderMenuActivity::MenuAction::READBOOKY_ASK_PAGE: {
       openReadBookYAskPage("", currentPageVisibleOffset.value_or(0));
       break;
@@ -3794,6 +3799,28 @@ void EpubReaderActivity::openReadBookYHighlightActions(const int clippingIndex) 
         }
       });
   requestUpdate();
+}
+
+void EpubReaderActivity::openReadBookYNotebook() {
+  if (!isReadBookYBook_) return;
+  auto notebook = makeUniqueNoThrow<readbooky::ReadBookYNotebookActivity>(renderer, mappedInput, readbookySidecar_);
+  if (!notebook) {
+    LOG_ERR("RBY", "OOM: ReadBooky notebook");
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(notebook), [this](const ActivityResult& result) {
+    READBOOKY_PAGE.refreshUnreadFlagForJourney(readbookySidecar_.journeyId);
+    if (!result.isCancelled) {
+      if (const auto* progress = std::get_if<ProgressChangeResult>(&result.data)) {
+        if (epub && progress->spineIndex >= 0 && progress->spineIndex < epub->getSpineItemsCount()) {
+          applyProgressChange(*progress);
+          return;
+        }
+      }
+    }
+    requestUpdate();
+  });
 }
 
 void EpubReaderActivity::openReadBookYAskPage(const std::string& selectedText, const uint32_t startOffset) {

@@ -11,6 +11,15 @@
 #define READBOOKY_API_BASE_URL "https://readbooky.social/device/v1"
 #endif
 
+// Independent ReadBooky firmware version (separate from upstream CROSSPOINT_VERSION).
+// Set explicitly in release builds (`[env:x4pro-readbooky-release]`).
+#ifndef READBOOKY_FIRMWARE_VERSION
+#define READBOOKY_FIRMWARE_VERSION "1.0.0-dev"
+#endif
+#ifndef READBOOKY_FIRMWARE_VERSION_CODE
+#define READBOOKY_FIRMWARE_VERSION_CODE 0
+#endif
+
 // Public Firebase Web API key (identical to readbooky/public/firebase-config.js).
 // This identifies the Firebase project for email/password authentication; it is NOT a secret.
 #ifndef READBOOKY_FIREBASE_WEB_API_KEY
@@ -26,6 +35,16 @@ namespace readbooky {
 
 inline constexpr const char* DEVICE_MODEL = "xteink-x4-pro";
 inline constexpr const char* NVS_AUTH_NAMESPACE = "rby_auth";
+inline constexpr const char* NVS_OTA_NAMESPACE = "rby_ota";
+
+// ReadBooky OTA hardware identity & safety policy
+inline constexpr const char* OTA_DEVICE_ID = "x4pro";
+inline constexpr const char* OTA_BOARD_ID = "x4pro";
+inline constexpr const char* OTA_CHIP_ID = "esp32s3";
+inline constexpr uint16_t OTA_EXPECTED_CHIP_ID = 9;
+inline constexpr int64_t OTA_AUTO_CHECK_INTERVAL_SEC = 86400LL;  // Max once per 24h while Wi-Fi active
+inline constexpr uint16_t OTA_MIN_BATTERY_PERCENT = 20;
+inline constexpr uint32_t OTA_HEALTH_CONFIRM_DELAY_MS = 5000U;
 
 // SD card storage layout (all accessed strictly through HalStorage / Storage)
 inline constexpr const char* ROOT_DIR = "/.readbooky";
@@ -35,8 +54,13 @@ inline constexpr const char* OUTBOX_REJECTED_PATH = "/.readbooky/outbox/rejected
 inline constexpr const char* LIBRARY_CACHE_PATH = "/.readbooky/library.json";
 inline constexpr const char* BOOKS_CACHE_DIR = "/.readbooky/books";
 inline constexpr const char* PAGE_CACHE_DIR = "/.readbooky/page";
+inline constexpr const char* OTA_DIR = "/.readbooky/ota";
+inline constexpr const char* OTA_STATE_PATH = "/.readbooky/ota/state.json";
+inline constexpr const char* OTA_STAGE_BIN_PATH = "/.readbooky/ota/firmware.bin";
 inline constexpr const char* EPUB_DOWNLOAD_DIR = "/Books/ReadBookY";
 inline constexpr const char* DICTIONARY_DIR = "/dictionaries";
+inline constexpr const char* DICTIONARY_STAGE_DIR = "/.readbooky/dict_stage";
+inline constexpr const char* DICTIONARY_INSTALLED_PATH = "/.readbooky/dictionary_installed.json";
 inline constexpr const char* SIDECAR_SUFFIX = ".readbooky.json";
 
 // Reaction keys matching ReadBookY web app (`public/js/app.js`) exactly

@@ -1,3 +1,5 @@
+#ifndef ENABLE_READBOOKY
+
 #include "OtaUpdater.h"
 
 // clang-format off
@@ -241,3 +243,5 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
   LOG_INF("OTA", "Update completed");
   return OK;
 }
+
+#endif  // !ENABLE_READBOOKY

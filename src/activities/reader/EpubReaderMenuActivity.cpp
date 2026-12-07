@@ -82,6 +82,7 @@ void EpubReaderMenuActivity::buildMenuItems(std::vector<MenuItem>& items, const 
   items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
 #ifdef ENABLE_READBOOKY
   if (isReadBookYBook) {
+    items.push_back({MenuAction::READBOOKY_NOTEBOOK, StrId::STR_READBOOKY_NOTEBOOK});
     items.push_back({MenuAction::READBOOKY_ASK_PAGE, StrId::STR_READBOOKY_ASK_PAGE});
     items.push_back({MenuAction::READBOOKY_PAGE_HISTORY,
                      hasUnreadPageAnswer ? StrId::STR_READBOOKY_PAGE_ANSWER_READY : StrId::STR_READBOOKY_PAGE_HISTORY});

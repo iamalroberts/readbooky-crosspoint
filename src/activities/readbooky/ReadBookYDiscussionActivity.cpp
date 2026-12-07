@@ -141,7 +141,7 @@ void ReadBookYDiscussionActivity::reloadDiscussion() {
       const std::string rRx = formatReactionsSummary(rep, myUid);
       std::string rLabel = "  > " + rep.authorName + ": " + rep.content;
       if (rLabel.size() > 92) rLabel = rLabel.substr(0, 89) + "...";
-      rows_.push_back({RowKind::Comment, rLabel, rRx.empty() ? "Reply · Tap for actions" : ("Reply · " + rRx), "",
+      rows_.push_back({RowKind::Comment, rLabel, rRx.empty() ? "Reply - Tap for actions" : ("Reply - " + rRx), "",
                        rep.id, true});
     }
   }

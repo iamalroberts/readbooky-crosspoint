@@ -124,6 +124,8 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   bleturner::writeJson(ble, doc);
 #ifdef ENABLE_READBOOKY
   doc["readbookySyncOnSleep"] = readbookySyncOnSleep;
+  doc["readbookyOtaChannel"] = readbookyOtaChannel;
+  doc["readbookyOtaAutoCheck"] = readbookyOtaAutoCheck;
 #endif
 }
 
@@ -318,6 +320,12 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
 #ifdef ENABLE_READBOOKY
   if (doc["readbookySyncOnSleep"].is<uint8_t>()) {
     readbookySyncOnSleep = doc["readbookySyncOnSleep"].as<uint8_t>() ? 1 : 0;
+  }
+  if (doc["readbookyOtaChannel"].is<uint8_t>()) {
+    readbookyOtaChannel = doc["readbookyOtaChannel"].as<uint8_t>() == 1 ? 1 : 0;
+  }
+  if (doc["readbookyOtaAutoCheck"].is<uint8_t>()) {
+    readbookyOtaAutoCheck = doc["readbookyOtaAutoCheck"].as<uint8_t>() ? 1 : 0;
   }
 #endif
 

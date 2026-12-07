@@ -12,11 +12,13 @@
 #include "MappedInputManager.h"
 #include "ReadBookYLibraryActivity.h"
 #include "ReadBookYLoginActivity.h"
+#include "ReadBookYOtaActivity.h"
 #include "ReadBookYPageHistoryActivity.h"
 #include "ReadBookYSettingsActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "readbooky/ReadBookYAuth.h"
+#include "readbooky/ReadBookYOta.h"
 #include "readbooky/ReadBookYOutbox.h"
 #include "readbooky/ReadBookYPage.h"
 #include "readbooky/ReadBookYStorage.h"
@@ -32,7 +34,15 @@ ReadBookYHomeActivity::ReadBookYHomeActivity(GfxRenderer& renderer, MappedInputM
 void ReadBookYHomeActivity::onEnter() {
   UiListActivity::onEnter();
   READBOOKY_SYNC.begin();
+  READBOOKY_OTA.begin();
   rebuildRows();
+
+  const std::string rollbackMsg = READBOOKY_OTA.consumeRollbackNotice();
+  if (!rollbackMsg.empty()) {
+    const char* opts[] = {"OK"};
+    popup_.showMessage("Update Rolled Back", rollbackMsg.c_str(), opts, 1, 0, [](int) {});
+    requestUpdate();
+  }
 }
 
 int ReadBookYHomeActivity::listCount() const { return static_cast<int>(rows_.size()); }
@@ -46,10 +56,17 @@ bool ReadBookYHomeActivity::handleCustomInput() {
 void ReadBookYHomeActivity::rebuildRows() {
   rows_.clear();
   hasContinueBook_ = false;
+  hasPendingUpdate_ = READBOOKY_OTA.hasPendingPrompt(pendingUpdate_);
+
+  if (hasPendingUpdate_) {
+    rows_.push_back({RowKind::UpdateAvailable, "Update Available: v" + pendingUpdate_.version,
+                     "ReadBooky (" + pendingUpdate_.channel + ") - Install or dismiss",
+                     pendingUpdate_.required ? "Required" : "Install"});
+  }
 
   if (!READBOOKY_AUTH.isSignedIn()) {
     rows_.push_back({RowKind::SignIn, "Sign In to ReadBooky", "Use your ReadBooky email and password", ""});
-    rows_.push_back({RowKind::Settings, "ReadBooky Settings", "Wi-Fi, offline dictionary, device info", ""});
+    rows_.push_back({RowKind::Settings, "ReadBooky Settings", "Software updates, Wi-Fi, dictionary, device info", ""});
   } else {
     std::vector<ReadBookYBookMeta> lib;
     if (ReadBookYStorage::loadLibraryCache(lib)) {
@@ -68,7 +85,7 @@ void ReadBookYHomeActivity::rebuildRows() {
       snprintf(pctBuf, sizeof(pctBuf), "%.0f%%", continueBook_.progress.progressPercent);
       std::string sub = continueBook_.author.empty() ? continueBook_.journeyName : continueBook_.author;
       if (READBOOKY_PAGE.hasUnreadForJourney(continueBook_.journeyId)) {
-        sub += " · Page found an answer";
+        sub += " - Page found an answer";
       }
       rows_.push_back({RowKind::ContinueReading, "Continue: " + continueBook_.title, sub, pctBuf});
     }
@@ -153,6 +170,12 @@ void ReadBookYHomeActivity::activateIndex(const int index) {
   app.clearTapFlash();
 
   switch (rows_[index].kind) {
+    case RowKind::UpdateAvailable:
+      if (hasPendingUpdate_) {
+        startActivityForResult(std::make_unique<ReadBookYOtaActivity>(renderer, mappedInput, pendingUpdate_),
+                               [this](const ActivityResult&) { requestUpdate(); });
+      }
+      break;
     case RowKind::SignIn:
       startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
                              [this](const ActivityResult&) { requestUpdate(); });

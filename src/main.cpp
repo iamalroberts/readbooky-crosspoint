@@ -52,7 +52,14 @@
 #include "util/SlideSwitch.h"
 #include "util/Timezones.h"
 #ifdef ENABLE_READBOOKY
+#include "readbooky/ReadBookYOta.h"
 #include "readbooky/ReadBookYSync.h"
+
+// Override Arduino-ESP32's weak C hook (`esp32-hal-misc.c`) so `initArduino()`
+// does NOT call `esp_ota_mark_app_valid_cancel_rollback()` before `setup()`.
+// ReadBookYOta confirms the new slot only after SD, display, settings, ReadBooky
+// init, first UI frame render, and a stability window succeed.
+extern "C" bool verifyRollbackLater(void) { return true; }
 #endif
 
 #if CROSSPOINT_VECTOR_FONTS
@@ -860,6 +867,10 @@ void setup() {
 
   mappedInputManager.beginPowerInput(!isSilentReboot || suppressRestartPower, mappedInputManager.isPowerHeld());
   allowSleepAt = millis() + (isSilentReboot ? 0 : 2000);
+#ifdef ENABLE_READBOOKY
+  READBOOKY_OTA.begin();
+  READBOOKY_OTA.markUiFrameRendered();
+#endif
 }
 
 void loop() {
@@ -869,6 +880,9 @@ void loop() {
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   mappedInputManager.update();
+#ifdef ENABLE_READBOOKY
+  READBOOKY_OTA.tickHealthConfirmation();
+#endif
 
   // Bluetooth page turner, before the USB drive's early return: a card handed to USB stops the radio
   // before anything else.

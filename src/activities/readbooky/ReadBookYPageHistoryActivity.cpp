@@ -2,6 +2,7 @@
 
 #ifdef ENABLE_READBOOKY
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -13,6 +14,7 @@
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/DictionaryDefinitionActivity.h"
 #include "components/UITheme.h"
+#include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYPage.h"
 
 namespace fui = freeink::ui;
@@ -77,7 +79,7 @@ void ReadBookYPageHistoryActivity::rebuildRows() {
 
   rowLabels_[0] = "Check Answers / Refresh";
   rowSubtitles_[0] = statusNote_.empty()
-                         ? (WiFi.status() == WL_CONNECTED ? "Sync queued questions & answers" : "Offline (showing cache)")
+                         ? (ReadBookYClient::isWifiReady() ? "Sync queued questions & answers" : "Offline (showing cache)")
                          : statusNote_;
   rowValues_[0] = std::to_string(items_.size()) + " items";
 
@@ -138,7 +140,7 @@ void ReadBookYPageHistoryActivity::render(RenderLock&& lock) {
 }
 
 void ReadBookYPageHistoryActivity::refreshFromServer() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this](const ActivityResult& res) {
                              if (!res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
@@ -149,6 +151,10 @@ void ReadBookYPageHistoryActivity::refreshFromServer() {
                              }
                            });
     return;
+  }
+
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
   }
 
   {
@@ -203,7 +209,7 @@ void ReadBookYPageHistoryActivity::openItem(const size_t idx) {
     return;
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
+  if (ReadBookYClient::isWifiReady()) {
     refreshFromServer();
   } else {
     const char* opts[] = {"OK"};

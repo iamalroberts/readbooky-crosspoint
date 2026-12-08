@@ -2,6 +2,7 @@
 
 #ifdef ENABLE_READBOOKY
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -10,10 +11,14 @@
 #include <cstdio>
 
 #include "MappedInputManager.h"
+#include "ReadBookYDiagnosticsActivity.h"
+#include "ReadBookYLoginActivity.h"
 #include "ReadBookYPageHistoryActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "readbooky/ReadBookYAuth.h"
+#include "readbooky/ReadBookYClient.h"
+#include "readbooky/ReadBookYErrors.h"
 #include "readbooky/ReadBookYStorage.h"
 #include "readbooky/ReadBookYSync.h"
 
@@ -27,7 +32,7 @@ ReadBookYLibraryActivity::ReadBookYLibraryActivity(GfxRenderer& renderer, Mapped
 void ReadBookYLibraryActivity::onEnter() {
   UiListActivity::onEnter();
   loadCached();
-  if (books_.empty() && WiFi.status() == WL_CONNECTED && READBOOKY_AUTH.isSignedIn()) {
+  if (books_.empty() && ReadBookYClient::isWifiReady() && READBOOKY_AUTH.isSignedIn()) {
     refreshFromServer();
   }
 }
@@ -54,7 +59,7 @@ void ReadBookYLibraryActivity::rebuildRowItems() {
 
   rowLabels_[0] = "Refresh Library";
   rowSubtitles_[0] = statusBanner_.empty()
-                         ? (WiFi.status() == WL_CONNECTED ? "Pull latest ReadBooky books" : "Offline (showing cache)")
+                         ? (ReadBookYClient::isWifiReady() ? "Pull latest ReadBooky books" : "Offline (showing cache)")
                          : statusBanner_;
   rowValues_[0] = std::to_string(books_.size()) + " books";
 
@@ -117,7 +122,7 @@ void ReadBookYLibraryActivity::render(RenderLock&& lock) {
 }
 
 void ReadBookYLibraryActivity::refreshFromServer() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this](const ActivityResult& res) {
                              if (!res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
@@ -130,6 +135,10 @@ void ReadBookYLibraryActivity::refreshFromServer() {
     return;
   }
 
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
+
   {
     RenderLock lock;
     GUI.drawPopup(renderer, "Loading ReadBooky library...");
@@ -138,7 +147,30 @@ void ReadBookYLibraryActivity::refreshFromServer() {
   if (READBOOKY_SYNC.fetchLibrary(books_, err)) {
     statusBanner_ = "Updated";
   } else {
-    statusBanner_ = err.empty() ? "Refresh failed" : err;
+    ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+    if (!diagErr.hasError()) {
+      diagErr = makeError(ErrorCode::Http5xx, NetStage::None, "/device/v1/library", "", 0, 0, err);
+    }
+    statusBanner_ = formatCompactErrorSummary(diagErr);
+    const UserErrorPopup ui = formatUserErrorPopup(diagErr, "refresh your library", ReadBookYClient::isWifiReady());
+    const char* opts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+    const bool showSignIn = ui.showSignIn;
+    const bool showConnTest = ui.showConnectionTest;
+    popup_.showMessage(ui.title.c_str(), ui.body.c_str(), opts, 3, 0, [this, showSignIn, showConnTest](const int idx) {
+      if (idx == 0) {
+        if (showSignIn) {
+          startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+        } else {
+          refreshFromServer();
+        }
+      } else if (idx == 1) {
+        const auto mode = showConnTest ? ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                       : ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+        startActivityForResult(std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                               [this](const ActivityResult&) { requestUpdate(); });
+      }
+    });
   }
   rebuildRowItems();
   requestUpdate();
@@ -151,7 +183,7 @@ void ReadBookYLibraryActivity::downloadAndOpenBook(const size_t bookIndex) {
     return;
   }
 
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this, bookIndex](const ActivityResult& res) {
                              if (!res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
@@ -162,6 +194,10 @@ void ReadBookYLibraryActivity::downloadAndOpenBook(const size_t bookIndex) {
                              }
                            });
     return;
+  }
+
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
   }
 
   Rect popupRect;
@@ -184,8 +220,32 @@ void ReadBookYLibraryActivity::downloadAndOpenBook(const size_t bookIndex) {
     return;
   }
 
-  const char* opts[] = {"OK"};
-  popup_.showMessage("Download Failed", err.empty() ? "Could not download EPUB." : err.c_str(), opts, 1, 0, [](int) {});
+  ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+  if (!diagErr.hasError()) {
+    diagErr = makeError(ErrorCode::DownloadFailed, NetStage::DownloadStream, "/device/v1/books/download", "", 0, 0, err);
+  }
+  const UserErrorPopup ui = formatUserErrorPopup(diagErr, "download this book", ReadBookYClient::isWifiReady());
+  const char* opts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+  const bool showSignIn = ui.showSignIn;
+  const bool showConnTest = ui.showConnectionTest;
+  popup_.showMessage(ui.title.c_str(), ui.body.c_str(), opts, 3, 0,
+                     [this, bookIndex, showSignIn, showConnTest](const int idx) {
+                       if (idx == 0) {
+                         if (showSignIn) {
+                           startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                                                  [this](const ActivityResult&) { requestUpdate(); });
+                         } else {
+                           downloadAndOpenBook(bookIndex);
+                         }
+                       } else if (idx == 1) {
+                         const auto mode = showConnTest
+                                               ? ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                               : ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+                         startActivityForResult(
+                             std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                             [this](const ActivityResult&) { requestUpdate(); });
+                       }
+                     });
   requestUpdate();
 }
 
@@ -214,14 +274,52 @@ void ReadBookYLibraryActivity::onRowLongPress(const int index) {
     if (choice == 0) {
       downloadAndOpenBook(bi);
     } else if (choice == 1) {
-      if (WiFi.status() == WL_CONNECTED) {
+      if (ReadBookYClient::isWifiReady()) {
+        if (auto* fcm = renderer.getFontCacheManager()) {
+          fcm->releaseSdFontCaches();
+        }
         {
           RenderLock lock;
           GUI.drawPopup(renderer, "Syncing book...");
         }
         std::string err;
-        READBOOKY_SYNC.syncJourneyNow(books_[bi].journeyId, books_[bi].bookId, books_[bi].editionId, false, err);
-        statusBanner_ = err.empty() ? "Book synced" : err;
+        const bool ok = READBOOKY_SYNC.syncJourneyNow(books_[bi].journeyId, books_[bi].bookId, books_[bi].editionId,
+                                                      false, err);
+        if (ok) {
+          statusBanner_ = "Book synced";
+        } else {
+          ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+          if (!diagErr.hasError()) {
+            diagErr = makeError(ErrorCode::SyncFailed, NetStage::None, "/device/v1/sync", "", 0, 0, err);
+          }
+          statusBanner_ = formatCompactErrorSummary(diagErr);
+          const UserErrorPopup ui = formatUserErrorPopup(diagErr, "sync this book", ReadBookYClient::isWifiReady());
+          const char* errOpts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+          const bool showSignIn = ui.showSignIn;
+          const bool showConnTest = ui.showConnectionTest;
+          popup_.showMessage(ui.title.c_str(), ui.body.c_str(), errOpts, 3, 0,
+                             [this, bi, showSignIn, showConnTest](const int idx) {
+                               if (idx == 0) {
+                                 if (showSignIn) {
+                                   startActivityForResult(
+                                       std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                                       [this](const ActivityResult&) { requestUpdate(); });
+                                 } else if (bi < books_.size() && ReadBookYClient::isWifiReady()) {
+                                   std::string retryErr;
+                                   READBOOKY_SYNC.syncJourneyNow(books_[bi].journeyId, books_[bi].bookId,
+                                                                 books_[bi].editionId, false, retryErr);
+                                   requestUpdate();
+                                 }
+                               } else if (idx == 1) {
+                                 const auto mode =
+                                     showConnTest ? ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                                  : ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+                                 startActivityForResult(
+                                     std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                                     [this](const ActivityResult&) { requestUpdate(); });
+                               }
+                             });
+        }
       } else {
         statusBanner_ = "Offline";
       }

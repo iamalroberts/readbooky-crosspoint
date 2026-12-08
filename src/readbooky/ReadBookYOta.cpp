@@ -29,8 +29,10 @@
 #include "ReadBookYAuth.h"
 #include "ReadBookYClient.h"
 #include "ReadBookYConfig.h"
+#include "ReadBookYDiagnostics.h"
 #include "ReadBookYFirmwareTag.h"
 #include "ReadBookYJsonAlloc.h"
+#include "ReadBookYLog.h"
 #include "ReadBookYOtaKeys.h"
 #include "ReadBookYStorage.h"
 #include "network/FirmwareFlasher.h"
@@ -480,19 +482,28 @@ OtaCheckStatus ReadBookYOta::checkForUpdate(const bool manual, OtaReleaseManifes
   const std::string url =
       std::string(READBOOKY_API_BASE_URL) + "/firmware/latest?device=" + OTA_DEVICE_ID + "&channel=" + channel;
 
-  HttpResponse res = ReadBookYClient::getJson(url, idToken);
+  HttpRequestOptions opts;
+  opts.errorContext = ErrorCategory::Ota;
+  HttpResponse res = ReadBookYClient::getJson(url, idToken, opts);
   ReadBookYAuth::secureScrub(idToken);
 
   if (res.statusCode == 401) {
-    errorOut = "Sign in required for Beta channel.";
+    READBOOKY_DIAG.recordError("OTA_CHECK_401", res.diagError);
+    errorOut = "Sign in required for Beta channel (" + res.diagError.codeStr + ", " + res.requestId + ").";
     return OtaCheckStatus::AuthRequiredForBeta;
   }
   if (res.statusCode == 403) {
-    errorOut = "This account is not authorized for Beta firmware.";
+    READBOOKY_DIAG.recordError("OTA_CHECK_403", res.diagError);
+    errorOut = "Account not authorized for Beta firmware (" + res.diagError.codeStr + ", " + res.requestId + ").";
     return OtaCheckStatus::BetaAccessDenied;
   }
   if (!res.ok()) {
-    errorOut = res.error.empty() ? "Could not reach ReadBooky update server" : res.error;
+    ReadBookYError diagErr = res.diagError.hasError()
+                                 ? res.diagError
+                                 : makeError(ErrorCode::OtaApiFailed, NetStage::ReadResponse, url, res.requestId,
+                                             res.statusCode, res.elapsedMs);
+    READBOOKY_DIAG.recordError("OTA_CHECK_FAIL", diagErr);
+    errorOut = formatCompactErrorSummary(diagErr);
     return OtaCheckStatus::NetworkError;
   }
 
@@ -573,7 +584,7 @@ OtaCheckStatus ReadBookYOta::checkForUpdate(const bool manual, OtaReleaseManifes
 
 void ReadBookYOta::maybePassiveCheckWhileOnline() {
   if (!SETTINGS.readbookyOtaAutoCheck) return;
-  if (WiFi.status() != WL_CONNECTED) return;  // NEVER wake Wi-Fi for passive checks
+  if (!ReadBookYClient::isWifiReady()) return;  // NEVER wake Wi-Fi for passive checks
   if (HalMemory::getInternalHeap().freeBytes < MIN_SYNC_FREE_HEAP) return;
 
   const int64_t nowSec = trustedtime::trustedNow();

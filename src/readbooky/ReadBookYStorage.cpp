@@ -81,6 +81,7 @@ bool ReadBookYStorage::ensureDirectories() {
   ok &= Storage.ensureDirectoryExists(BOOKS_CACHE_DIR);
   ok &= Storage.ensureDirectoryExists(PAGE_CACHE_DIR);
   ok &= Storage.ensureDirectoryExists(OTA_DIR);
+  ok &= Storage.ensureDirectoryExists(LOGS_DIR);
   ok &= Storage.ensureDirectoryExists("/Books");
   ok &= Storage.ensureDirectoryExists(EPUB_DOWNLOAD_DIR);
   return ok;

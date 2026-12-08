@@ -39,6 +39,8 @@ class ReadBookYOutbox {
                              const std::vector<ReadBookYOutboxOp>& rejectedOps);
 
   size_t pendingCount() const;
+  // Oldest pending operation timestamp in epoch milliseconds (0 if none or untrusted clock).
+  int64_t oldestPendingCreatedAtMs() const;
   // Pending social/content mutations excluding routine `update_progress` operations.
   size_t importantPendingCount() const;
   size_t rejectedCount() const;

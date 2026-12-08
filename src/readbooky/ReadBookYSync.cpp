@@ -9,6 +9,7 @@
 #include <TrustedTime.h>
 #include <WiFi.h>
 #include <esp_rom_sys.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -25,7 +26,9 @@
 #include "ReadBookYAuth.h"
 #include "ReadBookYClient.h"
 #include "ReadBookYConfig.h"
+#include "ReadBookYDiagnostics.h"
 #include "ReadBookYJsonAlloc.h"
+#include "ReadBookYLog.h"
 #include "ReadBookYOta.h"
 #include "ReadBookYOutbox.h"
 #include "ReadBookYPage.h"
@@ -272,10 +275,14 @@ ReadBookYSync& ReadBookYSync::getInstance() {
 }
 
 void ReadBookYSync::begin() {
+  ReadBookYClient::configureTlsMemory();
   ReadBookYStorage::ensureDirectories();
   READBOOKY_AUTH.begin();
   READBOOKY_OUTBOX.begin();
   READBOOKY_PAGE.begin();
+  READBOOKY_LOG.begin();
+  READBOOKY_DIAG.begin();
+  READBOOKY_DIAG.recordBoot();
 }
 
 bool ReadBookYSync::isAnchorFurtherForward(const ReadBookYAnchorRef& candidate, const ReadBookYAnchorRef& existing) {
@@ -290,6 +297,11 @@ bool ReadBookYSync::fetchLibrary(std::vector<ReadBookYBookMeta>& outBooks, std::
   errorOut.clear();
   std::string idToken;
   if (!READBOOKY_AUTH.ensureIdToken(idToken, errorOut)) {
+    {
+      std::lock_guard<std::mutex> sl(statusMutex_);
+      lastDiagError_ = READBOOKY_AUTH.lastError();
+      lastError_ = errorOut;
+    }
     ReadBookYStorage::loadLibraryCache(outBooks);
     return false;
   }
@@ -304,10 +316,22 @@ bool ReadBookYSync::fetchLibrary(std::vector<ReadBookYBookMeta>& outBooks, std::
 
     bool hasNext = false;
     {
-      HttpResponse res = ReadBookYClient::getJson(url, idToken);
+      HttpRequestOptions opts;
+      opts.errorContext = ErrorCategory::Network;
+      HttpResponse res = ReadBookYClient::getJson(url, idToken, opts);
       if (!res.ok()) {
         ReadBookYAuth::secureScrub(idToken);
-        errorOut = res.error.empty() ? "Library fetch failed" : res.error;
+        ReadBookYError diagErr = res.diagError.hasError()
+                                     ? res.diagError
+                                     : makeError(classifyHttpStatus(res.statusCode), NetStage::ReadResponse, url,
+                                                 res.requestId, res.statusCode, res.elapsedMs);
+        READBOOKY_DIAG.recordError("LIBRARY_FETCH_FAIL", diagErr);
+        {
+          std::lock_guard<std::mutex> sl(statusMutex_);
+          lastDiagError_ = diagErr;
+          lastError_ = formatCompactErrorSummary(diagErr);
+        }
+        errorOut = formatCompactErrorSummary(diagErr);
         ReadBookYStorage::loadLibraryCache(outBooks);
         return false;
       }
@@ -317,7 +341,15 @@ bool ReadBookYSync::fetchLibrary(std::vector<ReadBookYBookMeta>& outBooks, std::
       std::string().swap(res.body);
       if (parseFailed) {
         ReadBookYAuth::secureScrub(idToken);
-        errorOut = "Invalid library response";
+        ReadBookYError diagErr = makeError(ErrorCode::InvalidServerResponse, NetStage::ParseResponse, url,
+                                           res.requestId, res.statusCode, res.elapsedMs, "Invalid library JSON");
+        READBOOKY_DIAG.recordError("LIBRARY_PARSE_FAIL", diagErr);
+        {
+          std::lock_guard<std::mutex> sl(statusMutex_);
+          lastDiagError_ = diagErr;
+          lastError_ = formatCompactErrorSummary(diagErr);
+        }
+        errorOut = formatCompactErrorSummary(diagErr);
         ReadBookYStorage::loadLibraryCache(outBooks);
         return false;
       }
@@ -409,12 +441,26 @@ bool ReadBookYSync::downloadBook(ReadBookYBookMeta& bookInOut, std::string& erro
     const std::string targetId = !bookInOut.editionId.empty() ? bookInOut.editionId : bookInOut.bookId;
     const std::string url = std::string(READBOOKY_API_BASE_URL) + "/books/" + targetId + "/download";
     esp_rom_printf("[RBY-DL] stage=fetch_download_meta urlLength=%u\n", static_cast<unsigned>(url.size()));
-    HttpResponse res = ReadBookYClient::getJson(url, idToken);
+    HttpRequestOptions opts;
+    opts.errorContext = ErrorCategory::Download;
+    HttpResponse res = ReadBookYClient::getJson(url, idToken, opts);
     ReadBookYAuth::secureScrub(idToken);
 
     if (!res.ok()) {
-      esp_rom_printf("[RBY-DL] stage=fetch_download_meta_failed status=%d\n", res.statusCode);
-      errorOut = res.error.empty() ? "Download authorization failed" : res.error;
+      esp_rom_printf("[RBY-DL] stage=fetch_download_meta_failed status=%d req=%s\n", res.statusCode,
+                     res.requestId.c_str());
+      ReadBookYError diagErr = res.diagError.hasError()
+                                   ? res.diagError
+                                   : makeError(classifyHttpStatus(res.statusCode, ErrorCategory::Download),
+                                               NetStage::ReadResponse, url, res.requestId, res.statusCode,
+                                               res.elapsedMs);
+      READBOOKY_DIAG.recordError("BOOK_DL_META_FAIL", diagErr);
+      {
+        std::lock_guard<std::mutex> sl(statusMutex_);
+        lastDiagError_ = diagErr;
+        lastError_ = formatCompactErrorSummary(diagErr);
+      }
+      errorOut = formatCompactErrorSummary(diagErr);
       return false;
     }
 
@@ -423,7 +469,15 @@ bool ReadBookYSync::downloadBook(ReadBookYBookMeta& bookInOut, std::string& erro
     std::string().swap(res.body);
     if (parseFailed) {
       esp_rom_printf("[RBY-DL] stage=parse_download_meta_failed\n");
-      errorOut = "Invalid download metadata";
+      ReadBookYError diagErr = makeError(ErrorCode::InvalidServerResponse, NetStage::ParseResponse, url, res.requestId,
+                                         res.statusCode, res.elapsedMs, "Invalid download metadata JSON");
+      READBOOKY_DIAG.recordError("BOOK_DL_PARSE_FAIL", diagErr);
+      {
+        std::lock_guard<std::mutex> sl(statusMutex_);
+        lastDiagError_ = diagErr;
+        lastError_ = formatCompactErrorSummary(diagErr);
+      }
+      errorOut = formatCompactErrorSummary(diagErr);
       return false;
     }
 
@@ -445,7 +499,12 @@ bool ReadBookYSync::downloadBook(ReadBookYBookMeta& bookInOut, std::string& erro
 
   esp_rom_printf("[RBY-DL] stage=enter_downloadFileResumable signedUrlLength=%u\n",
                  static_cast<unsigned>(signedUrl.size()));
-  if (!ReadBookYClient::downloadFileResumable(signedUrl, destPath, sha256, fileSize, errorOut, onProgress)) {
+  ReadBookYError dlDiagErr;
+  if (!ReadBookYClient::downloadFileResumable(signedUrl, destPath, sha256, fileSize, errorOut, onProgress,
+                                              &dlDiagErr)) {
+    std::lock_guard<std::mutex> sl(statusMutex_);
+    lastDiagError_ = dlDiagErr;
+    lastError_ = errorOut;
     return false;
   }
 
@@ -607,11 +666,18 @@ bool ReadBookYSync::fetchDictionaries(std::vector<ReadBookYDictionaryPack>& outP
   if (!READBOOKY_AUTH.ensureIdToken(idToken, errorOut)) return false;
 
   const std::string url = std::string(READBOOKY_API_BASE_URL) + "/dictionaries";
-  const HttpResponse res = ReadBookYClient::getJson(url, idToken);
+  HttpRequestOptions opts;
+  opts.errorContext = ErrorCategory::Download;
+  const HttpResponse res = ReadBookYClient::getJson(url, idToken, opts);
   ReadBookYAuth::secureScrub(idToken);
 
   if (!res.ok()) {
-    errorOut = res.error.empty() ? "Dictionary list failed" : res.error;
+    ReadBookYError diagErr = res.diagError.hasError()
+                                 ? res.diagError
+                                 : makeError(classifyHttpStatus(res.statusCode, ErrorCategory::Download),
+                                             NetStage::ReadResponse, url, res.requestId, res.statusCode, res.elapsedMs);
+    READBOOKY_DIAG.recordError("DICT_FETCH_FAIL", diagErr);
+    errorOut = formatCompactErrorSummary(diagErr);
     return false;
   }
 
@@ -1298,53 +1364,95 @@ bool ReadBookYSync::toggleReactionLocal(const ReadBookYSidecar& sidecar, const s
 }
 
 bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::string& bookId,
-                                   const std::string& editionId, const bool mirrorClippings, std::string& errorOut) {
+                                   const std::string& editionId, const bool mirrorClippings, std::string& errorOut,
+                                   SyncTestReport* metricsOut) {
   errorOut.clear();
   if (journeyId.empty()) return false;
 
   std::lock_guard<std::mutex> lock(syncMutex_);
+  const uint64_t syncStartMs = static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+  const std::string syncReqId =
+      (metricsOut && isValidRequestId(metricsOut->requestId)) ? metricsOut->requestId : generateRequestId('R');
+
   std::string idToken;
   if (!READBOOKY_AUTH.ensureIdToken(idToken, errorOut)) {
+    ReadBookYError authErr = READBOOKY_AUTH.lastError();
+    if (!authErr.hasError()) {
+      authErr = makeError(ErrorCode::AuthRefreshFailed, NetStage::AuthRefresh, "/device/v1/sync", syncReqId, 0, 0,
+                          errorOut);
+    }
+    const uint32_t elapsed = static_cast<uint32_t>((static_cast<uint64_t>(esp_timer_get_time() / 1000LL) - syncStartMs));
+    READBOOKY_DIAG.recordSyncResult(false, authErr.requestId.empty() ? syncReqId : authErr.requestId, elapsed, 0, 0, 0,
+                                    0, false, authErr);
+    if (metricsOut) {
+      metricsOut->ok = false;
+      metricsOut->requestId = authErr.requestId.empty() ? syncReqId : authErr.requestId;
+      metricsOut->elapsedMs = elapsed;
+      metricsOut->error = authErr;
+    }
     std::lock_guard<std::mutex> sl(statusMutex_);
-    lastError_ = errorOut;
+    lastDiagError_ = authErr;
+    lastError_ = formatCompactErrorSummary(authErr);
+    errorOut = lastError_;
     return false;
   }
 
-  ReadBookYBookCache cache;
-  ReadBookYStorage::loadBookCache(journeyId, cache);
-  cache.journeyId = journeyId;
-  if (!bookId.empty()) cache.bookId = bookId;
-  if (!editionId.empty()) cache.editionId = editionId;
+  // Extract only book metadata + composite cursor and immediately release the full book cache
+  // so internal DRAM stays maximally free and unfragmented across the HTTPS/TLS request.
+  std::string resolvedBookId = bookId;
+  std::string resolvedEditionId = editionId;
+  ReadBookYSyncCursor syncCursor;
+  {
+    ReadBookYBookCache tmpCache;
+    ReadBookYStorage::loadBookCache(journeyId, tmpCache);
+    if (resolvedBookId.empty()) resolvedBookId = tmpCache.bookId;
+    if (resolvedEditionId.empty()) resolvedEditionId = tmpCache.editionId;
+    syncCursor = tmpCache.cursor;
+  }
 
-  // Gather pending WAL operations for this journey
-  std::vector<ReadBookYOutboxOp> allPending;
-  READBOOKY_OUTBOX.loadPending(allPending);
+  // Gather pending WAL operations for this journey and immediately release unrelated outbox items.
   std::vector<ReadBookYOutboxOp> journeyOps;
-  for (const auto& op : allPending) {
-    if (op.journeyId == journeyId && journeyOps.size() < MAX_OUTBOX_BATCH_OPS) {
-      journeyOps.push_back(op);
+  {
+    std::vector<ReadBookYOutboxOp> allPending;
+    READBOOKY_OUTBOX.loadPending(allPending);
+    for (auto& op : allPending) {
+      if (op.journeyId == journeyId && journeyOps.size() < MAX_OUTBOX_BATCH_OPS) {
+        journeyOps.push_back(std::move(op));
+      }
     }
   }
+
+  READBOOKY_LOG.log(LogSeverity::Info, "SYNC", "SYNC_START", syncReqId, "/device/v1/sync",
+                    "pending=" + std::to_string(journeyOps.size()));
 
   bool sentOps = false;
   bool hasMore = true;
   int pageLoops = 0;
+  uint32_t totalUploaded = 0;
+  uint32_t totalAccepted = 0;
+  uint32_t totalRejected = 0;
+  uint32_t totalChanges = 0;
+  bool anyResetRequired = false;
+  int lastHttpStatus = 0;
+  std::string lastReqId = syncReqId;
 
   while (hasMore && pageLoops < 10) {
     ++pageLoops;
+    const std::string pageReqId = (pageLoops == 1) ? syncReqId : generateRequestId('R');
+    lastReqId = pageReqId;
     std::string reqBody;
     {
       JsonDocument reqDoc(&PsramJsonAllocator::instance());
       reqDoc["journeyId"] = journeyId;
-      if (!cache.bookId.empty()) reqDoc["bookId"] = cache.bookId;
-      if (!cache.editionId.empty()) reqDoc["editionId"] = cache.editionId;
+      if (!resolvedBookId.empty()) reqDoc["bookId"] = resolvedBookId;
+      if (!resolvedEditionId.empty()) reqDoc["editionId"] = resolvedEditionId;
       reqDoc["deviceId"] = READBOOKY_AUTH.deviceId();
       reqDoc["limit"] = 100;
 
-      if (cache.cursor.initialized) {
+      if (syncCursor.initialized) {
         JsonObject cObj = reqDoc["cursor"].to<JsonObject>();
-        cObj["changedAtMs"] = cache.cursor.changedAtMs;
-        cObj["changeId"] = cache.cursor.changeId;
+        cObj["changedAtMs"] = syncCursor.changedAtMs;
+        cObj["changeId"] = syncCursor.changeId;
       } else {
         reqDoc["cursor"] = nullptr;
       }
@@ -1361,6 +1469,7 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
             o["payload"] = pParsed.as<JsonVariantConst>();
           }
         }
+        totalUploaded += static_cast<uint32_t>(journeyOps.size());
         sentOps = true;
       }
 
@@ -1368,13 +1477,43 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
     }
 
     const std::string url = std::string(READBOOKY_API_BASE_URL) + "/sync";
-    HttpResponse res = ReadBookYClient::postJson(url, reqBody, idToken);
+    ReadBookYClient::recordNetworkTelemetry("SYNC_PRE", pageReqId, url, NetStage::TcpConnect,
+                                            "page=" + std::to_string(pageLoops));
+    HttpRequestOptions reqOpts;
+    reqOpts.requestId = pageReqId;
+    reqOpts.connectTimeoutMs = HTTP_CONNECT_TLS_TIMEOUT_MS;
+    reqOpts.responseTimeoutMs = HTTP_SYNC_RESPONSE_TIMEOUT_MS;
+    reqOpts.errorContext = ErrorCategory::Sync;
+    HttpResponse res = ReadBookYClient::postJson(url, reqBody, idToken, reqOpts);
     std::string().swap(reqBody);
+    lastHttpStatus = res.statusCode;
 
     if (!res.ok()) {
       ReadBookYAuth::secureScrub(idToken);
-      errorOut = res.error.empty() ? "Sync request failed" : res.error;
+      ReadBookYError diagErr = res.diagError.hasError()
+                                   ? res.diagError
+                                   : makeError(classifyHttpStatus(res.statusCode, ErrorCategory::Sync),
+                                               NetStage::ReadResponse, url, pageReqId, res.statusCode, res.elapsedMs);
+      const uint32_t elapsed =
+          static_cast<uint32_t>((static_cast<uint64_t>(esp_timer_get_time() / 1000LL) - syncStartMs));
+      ReadBookYClient::recordNetworkTelemetry("SYNC_POST_FAIL", pageReqId, url, diagErr.stage, "fail", &diagErr);
+      READBOOKY_DIAG.recordSyncResult(false, pageReqId, elapsed, totalUploaded, totalAccepted, totalRejected,
+                                      totalChanges, anyResetRequired, diagErr);
+      if (metricsOut) {
+        metricsOut->ok = false;
+        metricsOut->requestId = pageReqId;
+        metricsOut->httpStatus = res.statusCode;
+        metricsOut->elapsedMs = elapsed;
+        metricsOut->uploaded = totalUploaded;
+        metricsOut->accepted = totalAccepted;
+        metricsOut->rejected = totalRejected;
+        metricsOut->changesReturned = totalChanges;
+        metricsOut->resetRequired = anyResetRequired;
+        metricsOut->error = diagErr;
+      }
+      errorOut = formatCompactErrorSummary(diagErr);
       std::lock_guard<std::mutex> sl(statusMutex_);
+      lastDiagError_ = diagErr;
       lastError_ = errorOut;
       return false;
     }
@@ -1384,95 +1523,154 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
     std::string().swap(res.body);
     if (parseFailed) {
       ReadBookYAuth::secureScrub(idToken);
-      errorOut = "Invalid sync JSON";
+      const uint32_t elapsed =
+          static_cast<uint32_t>((static_cast<uint64_t>(esp_timer_get_time() / 1000LL) - syncStartMs));
+      ReadBookYError diagErr = makeError(ErrorCode::InvalidServerResponse, NetStage::ParseResponse, url, pageReqId,
+                                         res.statusCode, res.elapsedMs, "Invalid sync JSON response");
+      READBOOKY_DIAG.recordSyncResult(false, pageReqId, elapsed, totalUploaded, totalAccepted, totalRejected,
+                                      totalChanges, anyResetRequired, diagErr);
+      if (metricsOut) {
+        metricsOut->ok = false;
+        metricsOut->requestId = pageReqId;
+        metricsOut->httpStatus = res.statusCode;
+        metricsOut->elapsedMs = elapsed;
+        metricsOut->error = diagErr;
+      }
+      errorOut = formatCompactErrorSummary(diagErr);
       std::lock_guard<std::mutex> sl(statusMutex_);
+      lastDiagError_ = diagErr;
       lastError_ = errorOut;
       return false;
     }
 
-    // 1. Acknowledge & atomically compact WAL operations
-    if (!journeyOps.empty()) {
-      std::unordered_set<std::string> ackedIds;
-      std::vector<ReadBookYOutboxOp> rejectedList;
-      for (JsonObjectConst opRes : respDoc["operationResults"].as<JsonArrayConst>()) {
-        const std::string opId = opRes["operationId"] | "";
-        const std::string st = opRes["status"] | "";
-        if (opId.empty()) continue;
-        if (st == "ok") {
-          ackedIds.insert(opId);
-          // Reconcile server-assigned canonical anchorId / cfiRange / ordinal on local highlight cache immediately
-          const std::string entId = opRes["entityId"] | "";
-          const std::string srvAnchorId = opRes["anchorId"] | "";
-          const std::string srvCfi = opRes["cfiRange"] | "";
-          const uint32_t srvOrd = opRes["ordinal"] | 0U;
-          if (!entId.empty() && !srvAnchorId.empty()) {
-            for (auto& h : cache.highlights) {
-              if (h.id == entId) {
-                const std::string oldAnchorId = h.anchorId;
-                h.anchorId = srvAnchorId;
-                if (!srvCfi.empty()) h.cfiRange = srvCfi;
-                if (srvOrd > 0) h.ordinal = srvOrd;
-                if (oldAnchorId != srvAnchorId) {
-                  for (auto& a : cache.anchors) {
-                    if (a.id == oldAnchorId) a.id = srvAnchorId;
+    // Apply acknowledged operations, snapshot/delta, and cursor in a tight scope AFTER TLS is closed.
+    {
+      ReadBookYBookCache cache;
+      ReadBookYStorage::loadBookCache(journeyId, cache);
+      cache.journeyId = journeyId;
+      if (!resolvedBookId.empty()) cache.bookId = resolvedBookId;
+      if (!resolvedEditionId.empty()) cache.editionId = resolvedEditionId;
+
+      // 1. Acknowledge & atomically compact WAL operations (ONLY for explicitly accepted/rejected ops)
+      if (!journeyOps.empty()) {
+        std::unordered_set<std::string> ackedIds;
+        std::vector<ReadBookYOutboxOp> rejectedList;
+        for (JsonObjectConst opRes : respDoc["operationResults"].as<JsonArrayConst>()) {
+          const std::string opId = opRes["operationId"] | "";
+          const std::string st = opRes["status"] | "";
+          if (opId.empty()) continue;
+          if (st == "ok") {
+            ackedIds.insert(opId);
+            ++totalAccepted;
+            const std::string entId = opRes["entityId"] | "";
+            const std::string srvAnchorId = opRes["anchorId"] | "";
+            const std::string srvCfi = opRes["cfiRange"] | "";
+            const uint32_t srvOrd = opRes["ordinal"] | 0U;
+            if (!entId.empty() && !srvAnchorId.empty()) {
+              for (auto& h : cache.highlights) {
+                if (h.id == entId) {
+                  const std::string oldAnchorId = h.anchorId;
+                  h.anchorId = srvAnchorId;
+                  if (!srvCfi.empty()) h.cfiRange = srvCfi;
+                  if (srvOrd > 0) h.ordinal = srvOrd;
+                  if (oldAnchorId != srvAnchorId) {
+                    for (auto& a : cache.anchors) {
+                      if (a.id == oldAnchorId) a.id = srvAnchorId;
+                    }
+                    for (auto& c : cache.comments) {
+                      if (c.anchorId == oldAnchorId) c.anchorId = srvAnchorId;
+                    }
                   }
-                  for (auto& c : cache.comments) {
-                    if (c.anchorId == oldAnchorId) c.anchorId = srvAnchorId;
-                  }
+                  break;
                 }
+              }
+            }
+          } else if (st == "rejected") {
+            ++totalRejected;
+            for (auto& srcOp : journeyOps) {
+              if (srcOp.operationId == opId) {
+                srcOp.lastError = opRes["message"] | (opRes["code"] | "rejected");
+                rejectedList.push_back(srcOp);
                 break;
               }
             }
           }
-        } else if (st == "rejected") {
-          for (auto& srcOp : journeyOps) {
-            if (srcOp.operationId == opId) {
-              srcOp.lastError = opRes["message"] | (opRes["code"] | "rejected");
-              rejectedList.push_back(srcOp);
-              break;
-            }
-          }
         }
+        if (!ackedIds.empty() || !rejectedList.empty()) {
+          READBOOKY_OUTBOX.acknowledgeAndCompact(ackedIds, rejectedList);
+        }
+        journeyOps.clear();
       }
-      if (!ackedIds.empty() || !rejectedList.empty()) {
-        READBOOKY_OUTBOX.acknowledgeAndCompact(ackedIds, rejectedList);
+
+      // 2. Apply snapshot (`resetRequired` or initial sync) OR incremental delta changes
+      const bool snapshotIncluded = respDoc["snapshotIncluded"] | false;
+      if (respDoc["resetRequired"] | false) anyResetRequired = true;
+      if (snapshotIncluded && !respDoc["snapshot"].isNull()) {
+        JsonObjectConst snap = respDoc["snapshot"].as<JsonObjectConst>();
+        totalChanges += static_cast<uint32_t>(snap["highlights"].as<JsonArrayConst>().size() +
+                                              snap["comments"].as<JsonArrayConst>().size() +
+                                              snap["anchors"].as<JsonArrayConst>().size());
+        applySnapshotToCache(snap, cache);
+      } else {
+        JsonArrayConst chArr = respDoc["changes"].as<JsonArrayConst>();
+        totalChanges += static_cast<uint32_t>(chArr.size());
+        applyDeltaChangesToCache(chArr, cache);
+        parsePositionFromJson(respDoc["position"].as<JsonObjectConst>(), cache.position);
       }
-      journeyOps.clear();
-    }
 
-    // 2. Apply snapshot (`resetRequired` or initial sync) OR incremental delta changes
-    const bool snapshotIncluded = respDoc["snapshotIncluded"] | false;
-    if (snapshotIncluded && !respDoc["snapshot"].isNull()) {
-      applySnapshotToCache(respDoc["snapshot"].as<JsonObjectConst>(), cache);
-    } else {
-      applyDeltaChangesToCache(respDoc["changes"].as<JsonArrayConst>(), cache);
-      parsePositionFromJson(respDoc["position"].as<JsonObjectConst>(), cache.position);
-    }
-
-    // 3. Advance deterministic composite cursor `(changedAtMs, changeId)`
-    if (!respDoc["cursor"].isNull()) {
-      cache.cursor.changedAtMs = respDoc["cursor"]["changedAtMs"] | cache.cursor.changedAtMs;
-      cache.cursor.changeId = respDoc["cursor"]["changeId"] | "";
-      cache.cursor.initialized = true;
+      // 3. Advance deterministic composite cursor `(changedAtMs, changeId)`
+      if (!respDoc["cursor"].isNull()) {
+        cache.cursor.changedAtMs = respDoc["cursor"]["changedAtMs"] | cache.cursor.changedAtMs;
+        cache.cursor.changeId = respDoc["cursor"]["changeId"] | "";
+        cache.cursor.initialized = true;
+      }
+      syncCursor = cache.cursor;
+      ReadBookYStorage::saveBookCache(cache);
+      if (mirrorClippings && !(respDoc["hasMore"] | false)) {
+        ReadBookYAnchors::mirrorToCrossPointClippings(cache);
+      }
     }
 
     hasMore = respDoc["hasMore"] | false;
+    ReadBookYClient::recordNetworkTelemetry("SYNC_POST_OK", pageReqId, url, NetStage::SyncApply,
+                                            "ok_page=" + std::to_string(pageLoops));
   }
 
   ReadBookYAuth::secureScrub(idToken);
-  ReadBookYStorage::saveBookCache(cache);
-  if (mirrorClippings) {
-    ReadBookYAnchors::mirrorToCrossPointClippings(cache);
-  }
 
   // Also flush & poll Page questions for this journey while online
   std::string pageErr;
   READBOOKY_PAGE.flushAndPollJourney(journeyId, pageErr);
 
+  const uint32_t totalElapsed =
+      static_cast<uint32_t>((static_cast<uint64_t>(esp_timer_get_time() / 1000LL) - syncStartMs));
+  ReadBookYError partialErr;
+  if (totalRejected > 0) {
+    partialErr = makeError(ErrorCode::SyncPartialReject, NetStage::SyncApply, "/device/v1/sync", lastReqId,
+                           lastHttpStatus, totalElapsed,
+                           std::to_string(totalRejected) + " queued item(s) rejected by server");
+  }
+  READBOOKY_DIAG.recordSyncResult(true, lastReqId, totalElapsed, totalUploaded, totalAccepted, totalRejected,
+                                  totalChanges, anyResetRequired, partialErr);
+
+  if (metricsOut) {
+    metricsOut->ok = true;
+    metricsOut->requestId = lastReqId;
+    metricsOut->httpStatus = lastHttpStatus;
+    metricsOut->elapsedMs = totalElapsed;
+    metricsOut->uploaded += totalUploaded;
+    metricsOut->accepted += totalAccepted;
+    metricsOut->rejected += totalRejected;
+    metricsOut->changesReturned += totalChanges;
+    metricsOut->resetRequired = metricsOut->resetRequired || anyResetRequired;
+    if (partialErr.hasError()) metricsOut->error = partialErr;
+  }
+
   lastSyncMs_.store(nowEpochMs(), std::memory_order_release);
   {
     std::lock_guard<std::mutex> sl(statusMutex_);
     lastError_.clear();
+    lastDiagError_ = partialErr;
   }
   return true;
 }
@@ -1480,25 +1678,34 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
 bool ReadBookYSync::syncAllNow(std::string& errorOut) {
   errorOut.clear();
   if (!READBOOKY_AUTH.isSignedIn()) {
-    errorOut = "Not signed in";
+    ReadBookYError e = makeError(ErrorCode::AuthNotSignedIn, NetStage::AuthRefresh);
+    {
+      std::lock_guard<std::mutex> sl(statusMutex_);
+      lastDiagError_ = e;
+      lastError_ = formatCompactErrorSummary(e);
+    }
+    errorOut = formatCompactErrorSummary(e);
     return false;
   }
 
-  // Collect all unique journeyIds that have pending outbox ops or downloaded books
+  // Collect unique journeyIds in tight scopes and release pending/library vectors BEFORE HTTPS sync!
   std::unordered_map<std::string, std::pair<std::string, std::string>> journeys;
-  std::vector<ReadBookYOutboxOp> pending;
-  READBOOKY_OUTBOX.loadPending(pending);
-  for (const auto& op : pending) {
-    if (!op.journeyId.empty()) {
-      journeys[op.journeyId] = {op.bookId, op.editionId};
+  {
+    std::vector<ReadBookYOutboxOp> pending;
+    READBOOKY_OUTBOX.loadPending(pending);
+    for (const auto& op : pending) {
+      if (!op.journeyId.empty()) {
+        journeys[op.journeyId] = {op.bookId, op.editionId};
+      }
     }
   }
-
-  std::vector<ReadBookYBookMeta> lib;
-  if (ReadBookYStorage::loadLibraryCache(lib)) {
-    for (const auto& b : lib) {
-      if (b.downloaded && !b.journeyId.empty()) {
-        journeys[b.journeyId] = {b.bookId, b.editionId};
+  {
+    std::vector<ReadBookYBookMeta> lib;
+    if (ReadBookYStorage::loadLibraryCache(lib)) {
+      for (const auto& b : lib) {
+        if (b.downloaded && !b.journeyId.empty()) {
+          journeys[b.journeyId] = {b.bookId, b.editionId};
+        }
       }
     }
   }
@@ -1515,7 +1722,12 @@ bool ReadBookYSync::syncAllNow(std::string& errorOut) {
   // Refresh library metadata when online
   std::vector<ReadBookYBookMeta> refreshed;
   std::string libErr;
-  fetchLibrary(refreshed, libErr);
+  if (!fetchLibrary(refreshed, libErr)) {
+    if (journeys.empty()) {
+      allOk = false;
+      if (errorOut.empty()) errorOut = libErr;
+    }
+  }
 
   // Piggyback passive 24-hour OTA check ONLY while Wi-Fi is already connected.
   // Never wakes Wi-Fi and never installs silently.
@@ -1523,17 +1735,104 @@ bool ReadBookYSync::syncAllNow(std::string& errorOut) {
   return allOk;
 }
 
+bool ReadBookYSync::runSyncTest(SyncTestReport& outReport,
+                                const std::function<void(const char* stageText)>& onStage) {
+  outReport = {};
+  outReport.testId = generateRequestId('T');
+  outReport.requestId = generateRequestId('R');
+  outReport.pendingBefore = READBOOKY_OUTBOX.pendingCount();
+
+  const uint64_t t0 = static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+  READBOOKY_LOG.log(LogSeverity::Info, "DIAG", "SYNC_TEST_START", outReport.requestId, "/device/v1/sync",
+                    "pending=" + std::to_string(outReport.pendingBefore));
+
+  if (onStage) onStage("Checking account & Wi-Fi...");
+  if (!READBOOKY_AUTH.isSignedIn()) {
+    outReport.error = makeError(ErrorCode::AuthNotSignedIn, NetStage::AuthRefresh, "/device/v1/sync",
+                                outReport.requestId);
+    outReport.stageSummary = "Not signed in";
+    outReport.pendingAfter = READBOOKY_OUTBOX.pendingCount();
+    READBOOKY_DIAG.recordError("SYNC_TEST_FAIL", outReport.error);
+    return false;
+  }
+
+  std::unordered_map<std::string, std::pair<std::string, std::string>> journeys;
+  {
+    std::vector<ReadBookYOutboxOp> pending;
+    READBOOKY_OUTBOX.loadPending(pending);
+    for (const auto& op : pending) {
+      if (!op.journeyId.empty()) journeys[op.journeyId] = {op.bookId, op.editionId};
+    }
+  }
+  {
+    std::vector<ReadBookYBookMeta> lib;
+    if (ReadBookYStorage::loadLibraryCache(lib)) {
+      for (const auto& b : lib) {
+        if (b.downloaded && !b.journeyId.empty()) journeys[b.journeyId] = {b.bookId, b.editionId};
+      }
+    }
+  }
+
+  if (journeys.empty()) {
+    // No downloaded books or queued ops yet -> test authenticated library refresh cleanly.
+    if (onStage) onStage("Syncing ReadBooky library...");
+    std::string libErr;
+    std::vector<ReadBookYBookMeta> fetched;
+    const bool ok = fetchLibrary(fetched, libErr);
+    outReport.elapsedMs = static_cast<uint32_t>(static_cast<uint64_t>(esp_timer_get_time() / 1000LL) - t0);
+    outReport.pendingAfter = READBOOKY_OUTBOX.pendingCount();
+    outReport.ok = ok;
+    if (ok) {
+      outReport.httpStatus = 200;
+      outReport.stageSummary = "Library synced (" + std::to_string(fetched.size()) + " books)";
+      READBOOKY_DIAG.recordSyncResult(true, outReport.requestId, outReport.elapsedMs, 0, 0, 0,
+                                      static_cast<uint32_t>(fetched.size()), false, {});
+    } else {
+      outReport.error = lastDiagError();
+      outReport.httpStatus = outReport.error.httpStatus;
+      outReport.requestId = outReport.error.requestId.empty() ? outReport.requestId : outReport.error.requestId;
+      outReport.stageSummary = "Library sync failed";
+    }
+    return ok;
+  }
+
+  bool allOk = true;
+  for (const auto& kv : journeys) {
+    if (onStage) onStage("Uploading queue & pulling changes...");
+    std::string err;
+    if (!syncJourneyNow(kv.first, kv.second.first, kv.second.second, /*mirrorClippings=*/false, err, &outReport)) {
+      allOk = false;
+      break;
+    }
+  }
+
+  outReport.elapsedMs = static_cast<uint32_t>(static_cast<uint64_t>(esp_timer_get_time() / 1000LL) - t0);
+  outReport.pendingAfter = READBOOKY_OUTBOX.pendingCount();
+  outReport.ok = allOk;
+  outReport.stageSummary = allOk
+                               ? (outReport.rejected > 0 ? "Completed with rejected items" : "Sync completed")
+                               : ("Failed at " + std::string(stageName(outReport.error.stage)));
+  return allOk;
+}
+
 void ReadBookYSync::backgroundSyncTask(void* param) {
   std::unique_ptr<BgSyncArg> arg(static_cast<BgSyncArg*>(param));
   auto& self = ReadBookYSync::getInstance();
 
-  if (WiFi.status() == WL_CONNECTED && READBOOKY_AUTH.isSignedIn() &&
-      HalMemory::getInternalHeap().freeBytes >= MIN_SYNC_FREE_HEAP) {
+  const auto intHeap = HalMemory::getInternalHeap();
+  if (ReadBookYClient::isWifiReady() && READBOOKY_AUTH.isSignedIn() && intHeap.freeBytes >= MIN_SYNC_FREE_HEAP &&
+      intHeap.largestBlockBytes >= 24U * 1024U) {
     std::string err;
     if (arg && !arg->priorityJourneyId.empty()) {
-      ReadBookYBookCache c;
-      ReadBookYStorage::loadBookCache(arg->priorityJourneyId, c);
-      self.syncJourneyNow(arg->priorityJourneyId, c.bookId, c.editionId, /*mirrorClippings=*/false, err);
+      std::string bId;
+      std::string edId;
+      {
+        ReadBookYBookCache c;
+        ReadBookYStorage::loadBookCache(arg->priorityJourneyId, c);
+        bId = c.bookId;
+        edId = c.editionId;
+      }
+      self.syncJourneyNow(arg->priorityJourneyId, bId, edId, /*mirrorClippings=*/false, err);
     } else {
       self.syncAllNow(err);
     }
@@ -1544,9 +1843,11 @@ void ReadBookYSync::backgroundSyncTask(void* param) {
 }
 
 void ReadBookYSync::triggerBackgroundSync(const std::string& priorityJourneyId) {
-  if (!READBOOKY_AUTH.isSignedIn() || WiFi.status() != WL_CONNECTED) return;
-  if (HalMemory::getInternalHeap().freeBytes < MIN_SYNC_FREE_HEAP) {
-    LOG_DBG("RBYSYNC", "Skipping background sync: low heap (%zu)", HalMemory::getInternalHeap().freeBytes);
+  if (!READBOOKY_AUTH.isSignedIn() || !ReadBookYClient::isWifiReady()) return;
+  const auto intHeap = HalMemory::getInternalHeap();
+  if (intHeap.freeBytes < MIN_SYNC_FREE_HEAP || intHeap.largestBlockBytes < 24U * 1024U) {
+    LOG_DBG("RBYSYNC", "Skipping background sync: low/fragmented internal heap (%zu free, %zu max block)",
+            intHeap.freeBytes, intHeap.largestBlockBytes);
     return;
   }
   bool expected = false;
@@ -1569,7 +1870,7 @@ void ReadBookYSync::triggerBackgroundSync(const std::string& priorityJourneyId) 
 
 void ReadBookYSync::prepareForSleep() {
   if (!SETTINGS.readbookySyncOnSleep) return;
-  if (!READBOOKY_AUTH.isSignedIn() || WiFi.status() != WL_CONNECTED) return;
+  if (!READBOOKY_AUTH.isSignedIn() || !ReadBookYClient::isWifiReady()) return;
   if (READBOOKY_OUTBOX.pendingCount() == 0 && READBOOKY_PAGE.totalQueuedOfflineCount() == 0) return;
   if (HalMemory::getInternalHeap().freeBytes < MIN_SYNC_FREE_HEAP) return;
 
@@ -1583,12 +1884,17 @@ std::string ReadBookYSync::lastError() const {
   return lastError_;
 }
 
+ReadBookYError ReadBookYSync::lastDiagError() const {
+  std::lock_guard<std::mutex> lock(statusMutex_);
+  return lastDiagError_;
+}
+
 std::string ReadBookYSync::statusSummary() const {
   if (!READBOOKY_AUTH.isSignedIn()) return "Not signed in";
   const size_t pending = READBOOKY_OUTBOX.pendingCount();
   const size_t rejected = READBOOKY_OUTBOX.rejectedCount();
   if (isSyncing()) return "Syncing...";
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     if (pending > 0) return "Offline (" + std::to_string(pending) + " queued)";
     return "Offline";
   }

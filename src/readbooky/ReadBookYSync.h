@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "ReadBookYClient.h"
+#include "ReadBookYDiagnostics.h"
+#include "ReadBookYErrors.h"
 #include "ReadBookYModels.h"
 
 namespace readbooky {
@@ -62,8 +64,12 @@ class ReadBookYSync {
 
   // Two-way delta sync (pushes pending WAL ops + pulls remote changes or full snapshot on resetRequired)
   bool syncJourneyNow(const std::string& journeyId, const std::string& bookId, const std::string& editionId,
-                      bool mirrorClippings, std::string& errorOut);
+                      bool mirrorClippings, std::string& errorOut, SyncTestReport* metricsOut = nullptr);
   bool syncAllNow(std::string& errorOut);
+
+  // Manual diagnostic Sync Test (preserves outbox on failure, captures per-stage metrics & requestId)
+  bool runSyncTest(SyncTestReport& outReport,
+                   const std::function<void(const char* stageText)>& onStage = nullptr);
 
   // Non-blocking background sync trigger (bounded heap/Wi-Fi/concurrency gate)
   void triggerBackgroundSync(const std::string& priorityJourneyId = "");
@@ -76,6 +82,7 @@ class ReadBookYSync {
   std::string statusSummary() const;
   int64_t lastSyncEpochMs() const { return lastSyncMs_.load(std::memory_order_acquire); }
   std::string lastError() const;
+  ReadBookYError lastDiagError() const;
 
  private:
   ReadBookYSync() = default;
@@ -88,6 +95,7 @@ class ReadBookYSync {
   std::atomic<bool> syncRunning_{false};
   std::atomic<int64_t> lastSyncMs_{0};
   std::string lastError_;
+  ReadBookYError lastDiagError_;
   std::string activeJourneyId_;
 };
 

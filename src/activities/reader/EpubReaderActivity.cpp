@@ -54,12 +54,16 @@
 #include "SilentRestart.h"
 #include "activities/network/WifiSelectionActivity.h"
 #ifdef ENABLE_READBOOKY
+#include "activities/readbooky/ReadBookYDiagnosticsActivity.h"
 #include "activities/readbooky/ReadBookYDiscussionActivity.h"
+#include "activities/readbooky/ReadBookYLoginActivity.h"
 #include "activities/readbooky/ReadBookYNotebookActivity.h"
 #include "activities/readbooky/ReadBookYPageActivity.h"
 #include "activities/readbooky/ReadBookYPageHistoryActivity.h"
 #include "readbooky/ReadBookYAnchors.h"
 #include "readbooky/ReadBookYAuth.h"
+#include "readbooky/ReadBookYClient.h"
+#include "readbooky/ReadBookYErrors.h"
 #include "readbooky/ReadBookYPage.h"
 #include "readbooky/ReadBookYStorage.h"
 #include "readbooky/ReadBookYSync.h"
@@ -3854,7 +3858,7 @@ void EpubReaderActivity::openReadBookYPageHistory() {
 
 void EpubReaderActivity::runReadBookYSyncInReader() {
   if (!isReadBookYBook_) return;
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!readbooky::ReadBookYClient::isWifiReady()) {
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this](const ActivityResult& res) {
                              if (!res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
@@ -3867,6 +3871,10 @@ void EpubReaderActivity::runReadBookYSyncInReader() {
     return;
   }
 
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
+
   {
     RenderLock lock;
     GUI.drawPopup(renderer, "Syncing ReadBooky...");
@@ -3875,9 +3883,34 @@ void EpubReaderActivity::runReadBookYSyncInReader() {
   const bool ok = READBOOKY_SYNC.syncJourneyNow(readbookySidecar_.journeyId, readbookySidecar_.bookId,
                                                 readbookySidecar_.editionId, /*mirrorClippings=*/true, err);
   READBOOKY_PAGE.refreshUnreadFlagForJourney(readbookySidecar_.journeyId);
-  if (!ok && !err.empty()) {
-    const char* opts[] = {"OK"};
-    readbookyPopup_.showMessage("Sync Error", err.c_str(), opts, 1, 0, [](int) {});
+  if (!ok) {
+    readbooky::ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+    if (!diagErr.hasError()) {
+      diagErr = readbooky::makeError(readbooky::ErrorCode::SyncFailed, readbooky::NetStage::None, "/device/v1/sync", "",
+                                     0, 0, err);
+    }
+    const readbooky::UserErrorPopup ui =
+        readbooky::formatUserErrorPopup(diagErr, "finish syncing", readbooky::ReadBookYClient::isWifiReady());
+    const char* opts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+    const bool showSignIn = ui.showSignIn;
+    const bool showConnTest = ui.showConnectionTest;
+    readbookyPopup_.showMessage(
+        ui.title.c_str(), ui.body.c_str(), opts, 3, 0, [this, showSignIn, showConnTest](const int idx) {
+          if (idx == 0) {
+            if (showSignIn) {
+              startActivityForResult(std::make_unique<readbooky::ReadBookYLoginActivity>(renderer, mappedInput),
+                                     [this](const ActivityResult&) { requestUpdate(); });
+            } else {
+              runReadBookYSyncInReader();
+            }
+          } else if (idx == 1) {
+            const auto mode = showConnTest
+                                  ? readbooky::ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                  : readbooky::ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+            startActivityForResult(std::make_unique<readbooky::ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                                   [this](const ActivityResult&) { requestUpdate(); });
+          }
+        });
   }
   requestUpdate();
 }

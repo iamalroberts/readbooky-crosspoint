@@ -2,6 +2,7 @@
 
 #ifdef ENABLE_READBOOKY
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -15,6 +16,7 @@
 #include "activities/reader/DictionaryDefinitionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
+#include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYPage.h"
 #include "readbooky/ReadBookYStorage.h"
 #include "readbooky/ReadBookYSync.h"
@@ -165,9 +167,13 @@ void ReadBookYPageActivity::openPagedAnswer(const ReadBookYPageItem& item) {
 void ReadBookYPageActivity::submitQuestion(const std::string& question) {
   if (question.empty()) return;
 
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
   {
     RenderLock lock;
-    GUI.drawPopup(renderer, WiFi.status() == WL_CONNECTED ? "Sending question to Page..." : "Saving question offline...");
+    GUI.drawPopup(renderer,
+                  ReadBookYClient::isWifiReady() ? "Sending question to Page..." : "Saving question offline...");
   }
 
   ReadBookYPageItem item;

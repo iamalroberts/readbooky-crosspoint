@@ -236,6 +236,21 @@ size_t ReadBookYOutbox::pendingCount() const {
   return cachedPendingCount_;
 }
 
+int64_t ReadBookYOutbox::oldestPendingCreatedAtMs() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<ReadBookYOutboxOp> pending;
+  if (!loadFileLocked(OUTBOX_WAL_PATH, pending) || pending.empty()) return 0;
+  cachedPendingCount_ = pending.size();
+  countsLoaded_ = true;
+  int64_t oldest = 0;
+  for (const auto& op : pending) {
+    if (op.createdAtMs > 0 && (oldest == 0 || op.createdAtMs < oldest)) {
+      oldest = op.createdAtMs;
+    }
+  }
+  return oldest;
+}
+
 size_t ReadBookYOutbox::importantPendingCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<ReadBookYOutboxOp> pending;

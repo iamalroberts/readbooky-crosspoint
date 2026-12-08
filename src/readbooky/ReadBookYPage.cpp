@@ -13,6 +13,8 @@
 #include "ReadBookYAuth.h"
 #include "ReadBookYClient.h"
 #include "ReadBookYConfig.h"
+#include "ReadBookYDiagnostics.h"
+#include "ReadBookYLog.h"
 #include "ReadBookYStorage.h"
 
 namespace readbooky {
@@ -185,7 +187,7 @@ bool ReadBookYPage::askQuestion(const ReadBookYSidecar& sidecar, const std::stri
   }
 
   // Attempt immediate non-blocking online submission if Wi-Fi is connected
-  if (WiFi.status() == WL_CONNECTED && READBOOKY_AUTH.isSignedIn()) {
+  if (ReadBookYClient::isWifiReady() && READBOOKY_AUTH.isSignedIn()) {
     std::string subErr;
     if (submitSingleRequestOnline(item, subErr)) {
       submittedOnlineOut = true;
@@ -251,13 +253,24 @@ bool ReadBookYPage::submitSingleRequestOnline(ReadBookYPageItem& item, std::stri
   serializeJson(reqDoc, body);
 
   const std::string url = std::string(READBOOKY_API_BASE_URL) + "/page/questions";
-  const HttpResponse res = ReadBookYClient::postJson(url, body, idToken);
+  HttpRequestOptions opts;
+  opts.requestId = generateRequestId('R');
+  opts.errorContext = ErrorCategory::Page;
+  READBOOKY_LOG.log(LogSeverity::Info, "PAGE", "PAGE_SUBMIT_START", opts.requestId, "/device/v1/page/questions");
+  const HttpResponse res = ReadBookYClient::postJson(url, body, idToken, opts);
   ReadBookYAuth::secureScrub(idToken);
 
   if (!res.ok()) {
-    errorOut = res.error.empty() ? "Page submit failed" : res.error;
+    ReadBookYError diagErr = res.diagError.hasError()
+                                 ? res.diagError
+                                 : makeError(ErrorCode::PageApiFailed, NetStage::ReadResponse, url, res.requestId,
+                                             res.statusCode, res.elapsedMs);
+    READBOOKY_DIAG.recordError("PAGE_SUBMIT_FAIL", diagErr);
+    errorOut = formatCompactErrorSummary(diagErr);
     return false;
   }
+  READBOOKY_LOG.log(LogSeverity::Info, "PAGE", "PAGE_SUBMIT_OK", res.requestId, "/device/v1/page/questions", "queued",
+                    res.elapsedMs, res.statusCode);
 
   JsonDocument respDoc;
   if (!deserializeJson(respDoc, res.body)) {
@@ -277,11 +290,18 @@ bool ReadBookYPage::pollSingleRequestOnline(ReadBookYPageItem& item, std::string
   if (!READBOOKY_AUTH.ensureIdToken(idToken, errorOut)) return false;
 
   const std::string url = std::string(READBOOKY_API_BASE_URL) + "/page/questions/" + item.requestId;
-  const HttpResponse res = ReadBookYClient::getJson(url, idToken);
+  HttpRequestOptions opts;
+  opts.errorContext = ErrorCategory::Page;
+  const HttpResponse res = ReadBookYClient::getJson(url, idToken, opts);
   ReadBookYAuth::secureScrub(idToken);
 
   if (!res.ok()) {
-    errorOut = res.error.empty() ? "Page poll failed" : res.error;
+    ReadBookYError diagErr = res.diagError.hasError()
+                                 ? res.diagError
+                                 : makeError(ErrorCode::PageApiFailed, NetStage::ReadResponse, url, res.requestId,
+                                             res.statusCode, res.elapsedMs);
+    READBOOKY_DIAG.recordError("PAGE_POLL_FAIL", diagErr);
+    errorOut = formatCompactErrorSummary(diagErr);
     return false;
   }
 
@@ -301,7 +321,7 @@ bool ReadBookYPage::pollSingleRequestOnline(ReadBookYPageItem& item, std::string
 
 bool ReadBookYPage::flushAndPollJourney(const std::string& journeyId, std::string& errorOut) {
   errorOut.clear();
-  if (journeyId.empty() || WiFi.status() != WL_CONNECTED || !READBOOKY_AUTH.isSignedIn()) return false;
+  if (journeyId.empty() || !ReadBookYClient::isWifiReady() || !READBOOKY_AUTH.isSignedIn()) return false;
 
   std::vector<ReadBookYPageItem> items;
   {
@@ -451,7 +471,7 @@ void ReadBookYPage::markRead(const std::string& journeyId, const std::string& re
     }
   }
 
-  if (shouldAckOnline && WiFi.status() == WL_CONNECTED && READBOOKY_AUTH.isSignedIn()) {
+  if (shouldAckOnline && ReadBookYClient::isWifiReady() && READBOOKY_AUTH.isSignedIn()) {
     std::string idToken, err;
     if (READBOOKY_AUTH.ensureIdToken(idToken, err)) {
       const std::string url = std::string(READBOOKY_API_BASE_URL) + "/page/questions/" + requestId + "?ack=1";
@@ -494,7 +514,7 @@ bool ReadBookYPage::retryFailedQuestion(const std::string& journeyId, const std:
     return false;
   }
 
-  if (WiFi.status() == WL_CONNECTED && READBOOKY_AUTH.isSignedIn()) {
+  if (ReadBookYClient::isWifiReady() && READBOOKY_AUTH.isSignedIn()) {
     if (submitSingleRequestOnline(cloned, errorOut)) {
       submittedOnlineOut = true;
       std::lock_guard<std::mutex> lock(mutex_);

@@ -2,18 +2,23 @@
 
 #ifdef ENABLE_READBOOKY
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <WiFi.h>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
+#include "ReadBookYDiagnosticsActivity.h"
 #include "ReadBookYLoginActivity.h"
 #include "ReadBookYSoftwareActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "readbooky/ReadBookYAuth.h"
+#include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYConfig.h"
+#include "readbooky/ReadBookYDiagnostics.h"
+#include "readbooky/ReadBookYErrors.h"
 #include "readbooky/ReadBookYOta.h"
 #include "readbooky/ReadBookYOutbox.h"
 #include "readbooky/ReadBookYPage.h"
@@ -29,12 +34,13 @@ constexpr int ROW_ACCOUNT = 0;
 constexpr int ROW_DEVICE = 1;
 constexpr int ROW_SOFTWARE = 2;
 constexpr int ROW_SYNC_NOW = 3;
-constexpr int ROW_OUTBOX = 4;
-constexpr int ROW_REJECTED = 5;
-constexpr int ROW_SYNC_SLEEP = 6;
-constexpr int ROW_DICTIONARY = 7;
-constexpr int ROW_SIGN_OUT = 8;
-constexpr int ROW_COUNT = 9;
+constexpr int ROW_DIAGNOSTICS = 4;
+constexpr int ROW_OUTBOX = 5;
+constexpr int ROW_REJECTED = 6;
+constexpr int ROW_SYNC_SLEEP = 7;
+constexpr int ROW_DICTIONARY = 8;
+constexpr int ROW_SIGN_OUT = 9;
+constexpr int ROW_COUNT = 10;
 
 std::string formatDictSizeMb(const uint64_t bytes) {
   char buf[24];
@@ -126,6 +132,8 @@ void ReadBookYSettingsActivity::rebuildRows() {
   rowValues_[ROW_DEVICE] = sess.deviceId.empty() ? DEVICE_MODEL : (sess.deviceId + " (X4 Pro)");
   rowValues_[ROW_SOFTWARE] = hasUpdate ? ("Update v" + pendingUpdate.version) : ("v" + std::string(READBOOKY_FIRMWARE_VERSION));
   rowValues_[ROW_SYNC_NOW] = READBOOKY_SYNC.statusSummary();
+  const ReadBookYError lastDiagErr = READBOOKY_DIAG.lastError();
+  rowValues_[ROW_DIAGNOSTICS] = lastDiagErr.hasError() ? ("Last: " + lastDiagErr.codeStr) : "Connection & logs";
   rowValues_[ROW_OUTBOX] = std::to_string(READBOOKY_OUTBOX.pendingCount()) + " ops, " +
                            std::to_string(READBOOKY_PAGE.totalQueuedOfflineCount()) + " Page";
   rowValues_[ROW_REJECTED] = std::to_string(READBOOKY_OUTBOX.rejectedCount()) + " items";
@@ -146,9 +154,8 @@ void ReadBookYSettingsActivity::rebuildRows() {
   rowValues_[ROW_SIGN_OUT] = "Remove device tokens";
 
   const char* labels[ROW_COUNT] = {
-      "Account",           "Device ID",         "Software",           "Sync Now",
-      "Pending Queue",     "Failed Sync Items", "Sync Before Sleep",  "Offline Dictionary",
-      "Sign Out",
+      "Account",       "Device ID",         "Software",          "Sync Now",           "Diagnostics",
+      "Pending Queue", "Failed Sync Items", "Sync Before Sleep", "Offline Dictionary", "Sign Out",
   };
   for (int i = 0; i < ROW_COUNT; ++i) {
     rowItems_[i] = {};
@@ -181,7 +188,7 @@ void ReadBookYSettingsActivity::render(RenderLock&& lock) {
 
 void ReadBookYSettingsActivity::runManualSync() {
   if (!READBOOKY_AUTH.isSignedIn()) return;
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this](const ActivityResult& res) {
                              if (!res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
@@ -194,15 +201,40 @@ void ReadBookYSettingsActivity::runManualSync() {
     return;
   }
 
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
+
   {
     RenderLock lock;
     GUI.drawPopup(renderer, "Syncing ReadBooky...");
   }
   std::string err;
   const bool ok = READBOOKY_SYNC.syncAllNow(err);
-  if (!ok && !err.empty()) {
-    const char* opts[] = {"OK"};
-    popup_.showMessage("Sync Warning", err.c_str(), opts, 1, 0, [](int) {});
+  if (!ok) {
+    ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+    if (!diagErr.hasError()) {
+      diagErr = makeError(ErrorCode::SyncFailed, NetStage::None, "/device/v1/sync", "", 0, 0, err);
+    }
+    const UserErrorPopup ui = formatUserErrorPopup(diagErr, "finish syncing", ReadBookYClient::isWifiReady());
+    const char* opts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+    const bool showSignIn = ui.showSignIn;
+    const bool showConnTest = ui.showConnectionTest;
+    popup_.showMessage(ui.title.c_str(), ui.body.c_str(), opts, 3, 0, [this, showSignIn, showConnTest](const int idx) {
+      if (idx == 0) {
+        if (showSignIn) {
+          startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+        } else {
+          runManualSync();
+        }
+      } else if (idx == 1) {
+        const auto mode = showConnTest ? ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                       : ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+        startActivityForResult(std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                               [this](const ActivityResult&) { requestUpdate(); });
+      }
+    });
   }
   requestUpdate();
 }
@@ -240,7 +272,7 @@ void ReadBookYSettingsActivity::runDictionaryInstaller() {
     requestUpdate();
     return;
   }
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this](const ActivityResult& res) {
                              if (!res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
@@ -253,13 +285,45 @@ void ReadBookYSettingsActivity::runDictionaryInstaller() {
     return;
   }
 
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
+
   {
     RenderLock lock;
     GUI.drawPopup(renderer, "Checking dictionaries...");
   }
   std::string err;
   fetchedDicts_.clear();
-  if (!READBOOKY_SYNC.fetchDictionaries(fetchedDicts_, err) || fetchedDicts_.empty()) {
+  const bool fetched = READBOOKY_SYNC.fetchDictionaries(fetchedDicts_, err);
+  if (!fetched) {
+    ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+    if (!diagErr.hasError()) {
+      diagErr = makeError(ErrorCode::Http5xx, NetStage::None, "/device/v1/dictionaries", "", 0, 0, err);
+    }
+    const UserErrorPopup ui = formatUserErrorPopup(diagErr, "check dictionaries", ReadBookYClient::isWifiReady());
+    const char* opts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+    const bool showSignIn = ui.showSignIn;
+    const bool showConnTest = ui.showConnectionTest;
+    popup_.showMessage(ui.title.c_str(), ui.body.c_str(), opts, 3, 0, [this, showSignIn, showConnTest](const int idx) {
+      if (idx == 0) {
+        if (showSignIn) {
+          startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+        } else {
+          runDictionaryInstaller();
+        }
+      } else if (idx == 1) {
+        const auto mode = showConnTest ? ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                       : ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+        startActivityForResult(std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                               [this](const ActivityResult&) { requestUpdate(); });
+      }
+    });
+    requestUpdate();
+    return;
+  }
+  if (fetchedDicts_.empty()) {
     const char* opts[] = {"OK"};
     const std::string msg = err.empty() ? "No server dictionary pack published. Place StarDict files in /dictionaries/."
                                         : err;
@@ -292,13 +356,41 @@ void ReadBookYSettingsActivity::runDictionaryInstaller() {
             GUI.fillPopupProgress(renderer, popupRect, static_cast<int>((done * 100ULL) / total));
           }
         });
-    const char* okOpts[] = {"OK"};
-    const std::string shortLabel = sanitizeUiAscii(packCopy.shortName.empty() ? packCopy.name : packCopy.shortName);
-    const std::string doneMsg = shortLabel + " " + sanitizeUiAscii(packCopy.version) +
-                                " verified and enabled.\nSelect a word while reading and choose Look Up to use offline.";
-    const std::string safeErr = sanitizeUiAscii(dlErr);
-    popup_.showMessage(ok ? "Dictionary Ready" : "Install Failed", ok ? doneMsg.c_str() : safeErr.c_str(), okOpts, 1, 0,
-                       [](int) {});
+    if (ok) {
+      const char* okOpts[] = {"OK"};
+      const std::string shortLabel = sanitizeUiAscii(packCopy.shortName.empty() ? packCopy.name : packCopy.shortName);
+      const std::string doneMsg = shortLabel + " " + sanitizeUiAscii(packCopy.version) +
+                                  " verified and enabled.\nSelect a word while reading and choose Look Up to use offline.";
+      popup_.showMessage("Dictionary Ready", doneMsg.c_str(), okOpts, 1, 0, [](int) {});
+    } else {
+      ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+      if (!diagErr.hasError()) {
+        diagErr =
+            makeError(ErrorCode::DownloadFailed, NetStage::DownloadStream, "/device/v1/dictionaries", "", 0, 0, dlErr);
+      }
+      const UserErrorPopup ui = formatUserErrorPopup(diagErr, "install dictionary", ReadBookYClient::isWifiReady());
+      const char* errOpts[3] = {ui.primaryAction.c_str(), ui.secondaryAction.c_str(), "Close"};
+      const bool showSignIn = ui.showSignIn;
+      const bool showConnTest = ui.showConnectionTest;
+      popup_.showMessage(ui.title.c_str(), ui.body.c_str(), errOpts, 3, 0,
+                         [this, showSignIn, showConnTest](const int idx) {
+                           if (idx == 0) {
+                             if (showSignIn) {
+                               startActivityForResult(std::make_unique<ReadBookYLoginActivity>(renderer, mappedInput),
+                                                      [this](const ActivityResult&) { requestUpdate(); });
+                             } else {
+                               runDictionaryInstaller();
+                             }
+                           } else if (idx == 1) {
+                             const auto mode = showConnTest
+                                                   ? ReadBookYDiagnosticsActivity::LaunchMode::AutoRunConnectionTest
+                                                   : ReadBookYDiagnosticsActivity::LaunchMode::Overview;
+                             startActivityForResult(
+                                 std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput, mode),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+                           }
+                         });
+    }
     requestUpdate();
   };
 
@@ -346,6 +438,9 @@ void ReadBookYSettingsActivity::activateIndex(const int index) {
                            [this](const ActivityResult&) { requestUpdate(); });
   } else if (index == ROW_SYNC_NOW) {
     runManualSync();
+  } else if (index == ROW_DIAGNOSTICS) {
+    startActivityForResult(std::make_unique<ReadBookYDiagnosticsActivity>(renderer, mappedInput),
+                           [this](const ActivityResult&) { requestUpdate(); });
   } else if (index == ROW_REJECTED) {
     showRejectedOps();
   } else if (index == ROW_SYNC_SLEEP) {

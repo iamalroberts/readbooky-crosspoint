@@ -4,16 +4,46 @@
 #include <HalSystem.h>
 #include <I18n.h>
 
+#include <cstdio>
+
 #include "components/UITheme.h"
 #include "fontIds.h"
+#ifdef ENABLE_READBOOKY
+#include "readbooky/ReadBookYConfig.h"
+#include "readbooky/ReadBookYErrors.h"
+#endif
 
 void CrashActivity::onEnter() {
   Activity::onEnter();
 
-  panicMessage = HalSystem::getPanicInfo(false);
-  if (panicMessage.empty()) {
-    panicMessage = tr(STR_CRASH_NO_REASON);
+  std::string rawPanic = HalSystem::getPanicInfo(false);
+  if (rawPanic.empty()) {
+    rawPanic = tr(STR_CRASH_NO_REASON);
   }
+#ifdef ENABLE_READBOOKY
+  readbooky::CrashSummaryInput input;
+  input.firmwareVersion = READBOOKY_FIRMWARE_VERSION;
+  input.resetReason = HalSystem::getResetReasonName();
+  input.panicMessage = rawPanic;
+  input.core = HalSystem::getPanicCore();
+  input.pc = HalSystem::getPanicPc();
+  input.backtraceCount = HalSystem::extractPanicCodePcs(input.backtracePcs, 6);
+  HalSystem::CrashBreadcrumb bc;
+  if (HalSystem::getCrashBreadcrumb(bc)) {
+    input.taskName = bc.lastTaskName;
+    input.internalFreeBytes = bc.internalFreeBytes;
+    input.largestInternalBlockBytes = bc.largestInternalBlockBytes;
+    input.psramFreeBytes = bc.psramFreeBytes;
+    input.lastRequestId = bc.lastRequestId;
+    input.lastErrorCode = bc.lastErrorCode;
+    input.lastStage = bc.lastStage;
+    input.lastEspErr = bc.lastEspErr;
+    input.lastTlsErr = bc.lastTlsErr;
+  }
+  panicMessage = readbooky::formatCrashSummaryForScreen(input);
+#else
+  panicMessage = rawPanic;
+#endif
 
   requestUpdateAndWait();
 }
@@ -39,22 +69,36 @@ void CrashActivity::render(RenderLock&&) {
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_CRASH_TITLE), nullptr,
                  false);
 
+  const auto smallLineHeight = renderer.getLineHeight(SMALL_FONT_ID);
   int y = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
 
-  auto descLines = renderer.wrappedText(UI_10_FONT_ID, tr(STR_CRASH_DESCRIPTION), contentWidth, 10);
+  auto descLines = renderer.wrappedText(SMALL_FONT_ID, tr(STR_CRASH_DESCRIPTION), contentWidth, 4);
   for (const auto& line : descLines) {
-    renderer.drawText(UI_10_FONT_ID, x, y, line.c_str());
-    y += lineHeight;
+    renderer.drawText(SMALL_FONT_ID, x, y, line.c_str());
+    y += smallLineHeight;
   }
 
-  y += metrics.verticalSpacing * 2;
+  y += metrics.verticalSpacing;
   renderer.drawText(UI_10_FONT_ID, x, y, tr(STR_CRASH_REASON));
   y += lineHeight + metrics.verticalSpacing;
 
-  auto panicLines = renderer.wrappedText(UI_10_FONT_ID, panicMessage.c_str(), contentWidth, 5);
-  for (const auto& line : panicLines) {
-    renderer.drawText(UI_10_FONT_ID, x, y, line.c_str());
-    y += lineHeight;
+  const int maxY = renderer.getScreenHeight() - metrics.buttonHintsHeight - smallLineHeight;
+  size_t pos = 0;
+  while (pos < panicMessage.size() && y <= maxY) {
+    const size_t nl = panicMessage.find('\n', pos);
+    const std::string para =
+        (nl == std::string::npos) ? panicMessage.substr(pos) : panicMessage.substr(pos, nl - pos);
+    pos = (nl == std::string::npos) ? panicMessage.size() : (nl + 1);
+    if (para.empty()) {
+      y += smallLineHeight / 2;
+      continue;
+    }
+    auto wrapped = renderer.wrappedText(SMALL_FONT_ID, para.c_str(), contentWidth, 4);
+    for (const auto& line : wrapped) {
+      if (y > maxY) break;
+      renderer.drawText(SMALL_FONT_ID, x, y, line.c_str());
+      y += smallLineHeight;
+    }
   }
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");

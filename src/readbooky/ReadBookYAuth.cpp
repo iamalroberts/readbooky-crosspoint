@@ -24,7 +24,9 @@
 #include "CrossPointSettings.h"
 #include "ReadBookYClient.h"
 #include "ReadBookYConfig.h"
+#include "ReadBookYDiagnostics.h"
 #include "ReadBookYJsonAlloc.h"
+#include "ReadBookYLog.h"
 #include "ReadBookYStorage.h"
 
 namespace readbooky {
@@ -361,30 +363,42 @@ bool ReadBookYAuth::signIn(const std::string& email, std::string& passwordInOut,
     // Scrub caller's plaintext password immediately before even waiting on network
     secureScrub(passwordInOut);
 
-    HttpResponse res = ReadBookYClient::postJson(READBOOKY_AUTH_SIGNIN_URL, reqBody);
+    const std::string reqId = generateRequestId('R');
+    READBOOKY_LOG.log(LogSeverity::Info, "AUTH", "AUTH_SIGNIN_START", reqId, "identitytoolkit.googleapis.com");
+    HttpRequestOptions reqOpts;
+    reqOpts.requestId = reqId;
+    reqOpts.errorContext = ErrorCategory::Auth;
+    HttpResponse res = ReadBookYClient::postJson(READBOOKY_AUTH_SIGNIN_URL, reqBody, "", reqOpts);
     // Scrub serialized request body containing password immediately after send
     secureScrub(reqBody);
 
     if (!res.ok()) {
+      ReadBookYError diagErr = res.diagError;
       JsonDocument errDoc(&PsramJsonAllocator::instance());
       if (!res.body.empty() && !deserializeJson(errDoc, res.body)) {
         const std::string msg = errDoc["error"]["message"] | "";
         if (msg == "INVALID_LOGIN_CREDENTIALS" || msg == "INVALID_PASSWORD" || msg == "EMAIL_NOT_FOUND") {
-          errorOut = "Invalid email or password";
+          diagErr = makeError(ErrorCode::AuthSignInFailed, NetStage::ReadResponse, "identitytoolkit.googleapis.com",
+                              reqId, res.statusCode, res.elapsedMs, "Invalid email or password");
         } else if (msg == "TOO_MANY_ATTEMPTS_TRY_LATER") {
-          errorOut = "Too many attempts; try later";
+          diagErr = makeError(ErrorCode::AuthRateLimited, NetStage::ReadResponse, "identitytoolkit.googleapis.com",
+                              reqId, res.statusCode, res.elapsedMs);
         } else if (!msg.empty()) {
-          errorOut = msg;
+          diagErr = makeError(ErrorCode::AuthSignInFailed, NetStage::ReadResponse, "identitytoolkit.googleapis.com",
+                              reqId, res.statusCode, res.elapsedMs, msg);
         }
       }
       secureScrub(res.body);
-      if (errorOut.empty()) {
-        if (res.isTransportFailure()) {
-          errorOut = "Can't reach ReadBooky right now.";
-        } else {
-          errorOut = res.error.empty() ? "Sign-in failed" : res.error;
-        }
+      if (!diagErr.hasError()) {
+        diagErr = makeError(ErrorCode::AuthSignInFailed, NetStage::ReadResponse, "identitytoolkit.googleapis.com",
+                            reqId, res.statusCode, res.elapsedMs);
       }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastError_ = diagErr;
+      }
+      READBOOKY_DIAG.recordError("AUTH_SIGNIN_FAIL", diagErr);
+      errorOut = formatCompactErrorSummary(diagErr);
       return false;
     }
 
@@ -392,7 +406,15 @@ bool ReadBookYAuth::signIn(const std::string& email, std::string& passwordInOut,
     const bool parseFailed = static_cast<bool>(deserializeJson(respDoc, res.body));
     secureScrub(res.body);
     if (parseFailed) {
-      errorOut = "Invalid auth response";
+      ReadBookYError diagErr = makeError(ErrorCode::InvalidServerResponse, NetStage::ParseResponse,
+                                         "identitytoolkit.googleapis.com", reqId, res.statusCode, res.elapsedMs,
+                                         "Invalid sign-in response");
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastError_ = diagErr;
+      }
+      READBOOKY_DIAG.recordError("AUTH_SIGNIN_PARSE_FAIL", diagErr);
+      errorOut = formatCompactErrorSummary(diagErr);
       return false;
     }
 
@@ -433,7 +455,11 @@ bool ReadBookYAuth::signIn(const std::string& email, std::string& passwordInOut,
       storeRamIdTokenLocked(idTokenPtr, idTokenLen);
       const int64_t nowSec = trustedtime::trustedNow();
       ramIdTokenExpiryEpochSec_ = nowSec + (expiresIn > 120 ? expiresIn : 3600);
+      lastError_ = {};
     }
+    READBOOKY_LOG.log(LogSeverity::Info, "AUTH", "AUTH_SIGNIN_OK", reqId, "identitytoolkit.googleapis.com", "ok",
+                      res.elapsedMs, res.statusCode);
+    READBOOKY_DIAG.recordAuthSuccess();
   }
 
   // Register device and fetch authoritative ReadBookY profile displayName + color
@@ -451,7 +477,8 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!session_.signedIn || session_.uid.empty()) {
-      errorOut = "Not signed in to ReadBooky";
+      lastError_ = makeError(ErrorCode::AuthNotSignedIn, NetStage::AuthRefresh);
+      errorOut = formatCompactErrorSummary(lastError_);
       return false;
     }
     const int64_t nowSec = trustedtime::trustedNow();
@@ -469,7 +496,10 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!loadRefreshTokenLocked(refreshToken)) {
-        errorOut = "Refresh token missing; please sign in again";
+        lastError_ = makeError(ErrorCode::AuthRefreshFailed, NetStage::AuthRefresh, "securetoken.googleapis.com", "",
+                               0, 0, "Refresh token missing; please sign in again");
+        READBOOKY_DIAG.recordError("AUTH_REFRESH_MISSING_TOKEN", lastError_);
+        errorOut = formatCompactErrorSummary(lastError_);
         return false;
       }
     }
@@ -482,32 +512,42 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
       serializeJson(reqDoc, reqBody);
     }
 
+    const std::string refreshReqId = generateRequestId('R');
+    ReadBookYClient::recordNetworkTelemetry("AUTH_REFRESH_PRE", refreshReqId, "securetoken.googleapis.com",
+                                            NetStage::AuthRefresh, "start");
+    READBOOKY_LOG.log(LogSeverity::Info, "AUTH", "AUTH_REFRESH_START", refreshReqId, "securetoken.googleapis.com");
     HttpResponse res;
     for (int attempt = 1; attempt <= REFRESH_MAX_ATTEMPTS; ++attempt) {
-      const bool wifiConnected = (WiFi.status() == WL_CONNECTED);
-      const int rssi = wifiConnected ? WiFi.RSSI() : 0;
+      const WifiLinkSnapshot wifiSnap = ReadBookYClient::captureWifiSnapshot();
+      const bool wifiConnected = isWifiAssociated(wifiSnap) && hasUsableWifiNetwork(wifiSnap);
+      const int rssi = wifiSnap.rssi;
       const auto heap = HalMemory::getInternalHeap();
 
-      rbyAuthLog("[RBY-AUTH] refresh attempt %d/%d", attempt, REFRESH_MAX_ATTEMPTS);
-      rbyAuthLog("[RBY-AUTH] host=securetoken.googleapis.com");
-      rbyAuthLog("[RBY-AUTH] wifiConnected=%s", wifiConnected ? "true" : "false");
-      rbyAuthLog("[RBY-AUTH] RSSI=%d", rssi);
-      rbyAuthLog("[RBY-AUTH] freeHeap=%zu", heap.freeBytes);
-      rbyAuthLog("[RBY-AUTH] largestBlock=%zu", heap.largestBlockBytes);
+      rbyAuthLog("[RBY-AUTH] refresh attempt %d/%d req=%s", attempt, REFRESH_MAX_ATTEMPTS, refreshReqId.c_str());
+      rbyAuthLog("[RBY-AUTH] host=securetoken.googleapis.com wifi=%s rssi=%d heap=%zu largest=%zu",
+                 wifiConnected ? "true" : "false", rssi, heap.freeBytes, heap.largestBlockBytes);
 
       if (!wifiConnected) {
         res = {};
+        res.requestId = refreshReqId;
         res.errorKind = HttpErrorKind::NoWifi;
-        res.error = "Wi-Fi not connected";
-        rbyAuthLog("[RBY-AUTH] open=NO_WIFI");
+        const ErrorCode ec = isWifiAssociated(wifiSnap) ? ErrorCode::WifiNoIp : ErrorCode::WifiDisconnected;
+        const NetStage st = isWifiAssociated(wifiSnap) ? NetStage::IpCheck : NetStage::WifiCheck;
+        res.diagError = makeError(ec, st, "securetoken.googleapis.com", refreshReqId);
+        res.error = formatCompactErrorSummary(res.diagError);
+        rbyAuthLog("[RBY-AUTH] open=NO_WIFI (%s)", formatWifiDiagnosticLogLine(wifiSnap).c_str());
         break;
       }
 
-      res = ReadBookYClient::postJson(READBOOKY_AUTH_REFRESH_URL, reqBody);
+      HttpRequestOptions reqOpts;
+      reqOpts.requestId = refreshReqId;
+      reqOpts.errorContext = ErrorCategory::Auth;
+      res = ReadBookYClient::postJson(READBOOKY_AUTH_REFRESH_URL, reqBody, "", reqOpts);
 
       if (res.espErr != 0) {
-        rbyAuthLog("[RBY-AUTH] open=%s (errno=%d tlsErr=0x%x certFlags=0x%x)",
-                   esp_err_to_name(static_cast<esp_err_t>(res.espErr)), res.sockErrno, res.tlsErr, res.tlsCertFlags);
+        rbyAuthLog("[RBY-AUTH] open=%s (errno=%d tlsErr=0x%x mbedtls=%s certFlags=0x%x)",
+                   esp_err_to_name(static_cast<esp_err_t>(res.espErr)), res.sockErrno, res.tlsErr,
+                   formatHexCode(res.mbedtlsErr, true).c_str(), res.tlsCertFlags);
       } else if (res.isHttpResponse()) {
         rbyAuthLog("[RBY-AUTH] open=ESP_OK httpStatus=%d", res.statusCode);
       } else {
@@ -528,7 +568,7 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
 
       // Retry transient transport/5xx failures with bounded backoff (1s, then 2s) while Wi-Fi remains connected
       if (attempt < REFRESH_MAX_ATTEMPTS && (res.isTransportFailure() || res.statusCode >= 500) &&
-          WiFi.status() == WL_CONNECTED) {
+          ReadBookYClient::isWifiReady()) {
         secureScrub(res.body);
         vTaskDelay(pdMS_TO_TICKS(REFRESH_BACKOFF_MS[attempt - 1]));
       } else {
@@ -536,32 +576,38 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
       }
     }
     secureScrub(reqBody);
+    ReadBookYClient::recordNetworkTelemetry("AUTH_REFRESH_POST", refreshReqId, "securetoken.googleapis.com",
+                                            NetStage::AuthRefresh, res.ok() ? "ok" : "fail",
+                                            res.ok() ? nullptr : &res.diagError);
 
     if (!res.ok()) {
       secureScrub(refreshToken);
 
+      ReadBookYError diagErr = res.diagError;
       // Only treat real HTTP 400/401/403 with Firebase auth rejection codes as requiring re-sign-in.
       // Network/transport failures ALWAYS preserve the existing refresh token and signed-in session.
       if (res.isHttpResponse() && (res.statusCode == 400 || res.statusCode == 401 || res.statusCode == 403)) {
         std::string fbErrCode;
         if (isFirebaseAuthRejection(res.body, fbErrCode)) {
           rbyAuthLog("[RBY-AUTH] rejected code=%s", fbErrCode.c_str());
-          errorOut = "Session expired; please sign in again.";
-        } else {
-          errorOut = "Can't verify account right now (HTTP " + std::to_string(res.statusCode) +
-                     "). Your account is still signed in.";
+          diagErr = makeError(ErrorCode::AuthRefreshFailed, NetStage::AuthRefresh, "securetoken.googleapis.com",
+                              refreshReqId, res.statusCode, res.elapsedMs,
+                              "Saved login expired or revoked (" + fbErrCode + ")");
+        } else if (!diagErr.hasError()) {
+          diagErr = makeError(classifyHttpStatus(res.statusCode, ErrorCategory::Auth), NetStage::AuthRefresh,
+                              "securetoken.googleapis.com", refreshReqId, res.statusCode, res.elapsedMs);
         }
-      } else if (res.errorKind == HttpErrorKind::ClockNotSynced) {
-        errorOut = "Clock not synced for secure sign-in. Your account is still signed in.";
-      } else if (res.errorKind == HttpErrorKind::NoWifi) {
-        errorOut = "Wi-Fi not connected. Your account is still signed in.";
-      } else if (res.isTransportFailure() || !res.isHttpResponse()) {
-        errorOut = "Can't reach ReadBooky right now. Your account is still signed in.";
-      } else {
-        errorOut = "ReadBooky temporarily unavailable (HTTP " + std::to_string(res.statusCode) +
-                   "). Your account is still signed in.";
+      } else if (!diagErr.hasError()) {
+        diagErr = makeError(ErrorCode::AuthRefreshFailed, NetStage::AuthRefresh, "securetoken.googleapis.com",
+                            refreshReqId, res.statusCode, res.elapsedMs);
       }
       secureScrub(res.body);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastError_ = diagErr;
+      }
+      READBOOKY_DIAG.recordError("AUTH_REFRESH_FAIL", diagErr);
+      errorOut = formatCompactErrorSummary(diagErr);
       return false;
     }
 
@@ -570,7 +616,15 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
     secureScrub(res.body);
     if (parseFailed) {
       secureScrub(refreshToken);
-      errorOut = "Invalid token refresh response";
+      ReadBookYError diagErr = makeError(ErrorCode::InvalidServerResponse, NetStage::ParseResponse,
+                                         "securetoken.googleapis.com", refreshReqId, res.statusCode, res.elapsedMs,
+                                         "Invalid token refresh response");
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastError_ = diagErr;
+      }
+      READBOOKY_DIAG.recordError("AUTH_REFRESH_PARSE_FAIL", diagErr);
+      errorOut = formatCompactErrorSummary(diagErr);
       return false;
     }
 
@@ -597,10 +651,14 @@ bool ReadBookYAuth::ensureIdToken(std::string& idTokenOut, std::string& errorOut
       if (!newRefreshToken.empty() && newRefreshToken != refreshToken) {
         saveRefreshTokenLocked(newRefreshToken);
       }
+      lastError_ = {};
     }
 
     secureScrub(refreshToken);
     secureScrub(newRefreshToken);
+    READBOOKY_LOG.log(LogSeverity::Info, "AUTH", "AUTH_REFRESH_OK", refreshReqId, "securetoken.googleapis.com", "ok",
+                      res.elapsedMs, res.statusCode);
+    READBOOKY_DIAG.recordAuthSuccess();
   }
 
   // All refresh HTTP, TLS, JSON, and temporary auth allocations are now destroyed/freed.
@@ -695,6 +753,11 @@ void ReadBookYAuth::signOut(const bool clearCaches) {
     ReadBookYStorage::clearUserCaches();
   }
   LOG_INF("RBYAUTH", "Signed out of ReadBookY and cleared session tokens");
+}
+
+ReadBookYError ReadBookYAuth::lastError() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return lastError_;
 }
 
 }  // namespace readbooky

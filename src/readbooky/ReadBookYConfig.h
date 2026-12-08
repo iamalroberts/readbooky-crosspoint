@@ -57,6 +57,8 @@ inline constexpr const char* PAGE_CACHE_DIR = "/.readbooky/page";
 inline constexpr const char* OTA_DIR = "/.readbooky/ota";
 inline constexpr const char* OTA_STATE_PATH = "/.readbooky/ota/state.json";
 inline constexpr const char* OTA_STAGE_BIN_PATH = "/.readbooky/ota/firmware.bin";
+inline constexpr const char* LOGS_DIR = "/.readbooky/logs";
+inline constexpr const char* DIAG_STATUS_PATH = "/.readbooky/diagnostics.json";
 inline constexpr const char* EPUB_DOWNLOAD_DIR = "/Books/ReadBookY";
 inline constexpr const char* DICTIONARY_DIR = "/dictionaries";
 inline constexpr const char* DICTIONARY_STAGE_DIR = "/.readbooky/dict_stage";
@@ -76,12 +78,28 @@ inline constexpr const char* REACTION_SHORT[REACTION_COUNT] = {
     "<3", "+1", "HA", "!!", ":(", ">:)",
 };
 
-// Network, heap, and storage safety budgets
+// Diagnostic correlation headers (sent ONLY to readbooky.social, never third-party hosts or GCS)
+inline constexpr const char* HEADER_REQUEST_ID = "X-ReadBooky-Request-Id";
+inline constexpr const char* HEADER_DEVICE_ID = "X-ReadBooky-Device-Id";
+inline constexpr const char* HEADER_FIRMWARE_VERSION = "X-ReadBooky-Firmware-Version";
+inline constexpr const char* HEADER_HARDWARE = "X-ReadBooky-Hardware";
+
+// Fixed-size rotating diagnostic log limits: 3 x 48 KB = 144 KB max forever.
+inline constexpr size_t DIAG_LOG_MAX_FILE_BYTES = 48U * 1024U;
+inline constexpr size_t DIAG_LOG_FILE_COUNT = 3U;
+inline constexpr size_t DIAG_RECENT_ERRORS_LIMIT = 20U;
+
+// Network, heap, timeout, and storage safety budgets (explicit & centralized)
 inline constexpr size_t MIN_SYNC_FREE_HEAP = 64U * 1024U;
 inline constexpr size_t MAX_JSON_RESPONSE_BYTES = 256U * 1024U;
 inline constexpr size_t DOWNLOAD_CHUNK_BYTES = 4096U;
-inline constexpr uint32_t HTTP_TIMEOUT_MS = 20000U;
-inline constexpr uint32_t CLOCK_SYNC_TIMEOUT_MS = 6000U;
+inline constexpr uint32_t DNS_LOOKUP_TIMEOUT_MS = 8000U;
+inline constexpr uint32_t CLOCK_SYNC_TIMEOUT_MS = 8000U;
+inline constexpr uint32_t HTTP_CONNECT_TLS_TIMEOUT_MS = 15000U;
+inline constexpr uint32_t HTTP_API_REQUEST_TIMEOUT_MS = 25000U;
+inline constexpr uint32_t HTTP_SYNC_RESPONSE_TIMEOUT_MS = 30000U;
+inline constexpr uint32_t HTTP_DOWNLOAD_INACTIVITY_TIMEOUT_MS = 45000U;
+inline constexpr uint32_t HTTP_TIMEOUT_MS = HTTP_API_REQUEST_TIMEOUT_MS;
 inline constexpr uint32_t ID_TOKEN_REFRESH_MARGIN_SEC = 120U;
 inline constexpr size_t MAX_OUTBOX_BATCH_OPS = 25U;
 inline constexpr size_t MAX_OUTBOX_LINES = 500U;

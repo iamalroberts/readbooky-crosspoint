@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 
+#include "ReadBookYErrors.h"
 #include "ReadBookYModels.h"
 
 namespace readbooky {
@@ -43,6 +44,9 @@ class ReadBookYAuth {
   // Wipes NVS auth namespace, zeroes RAM tokens, and optionally clears ReadBookY SD caches.
   void signOut(bool clearCaches = true);
 
+  // Structured diagnostic error from the most recent auth attempt.
+  ReadBookYError lastError() const;
+
   // Securely scrubs sensitive string memory before clearing.
   static void secureScrub(std::string& s);
 
@@ -70,6 +74,7 @@ class ReadBookYAuth {
   size_t ramIdTokenLen_ = 0;
   std::string ramIdTokenFallback_;
   int64_t ramIdTokenExpiryEpochSec_ = 0;
+  ReadBookYError lastError_;
 };
 
 #define READBOOKY_AUTH readbooky::ReadBookYAuth::getInstance()

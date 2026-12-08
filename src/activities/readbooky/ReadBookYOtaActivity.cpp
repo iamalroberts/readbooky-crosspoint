@@ -3,6 +3,7 @@
 #ifdef ENABLE_READBOOKY
 
 #include <Arduino.h>
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <WiFi.h>
@@ -14,7 +15,9 @@
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYConfig.h"
+#include "readbooky/ReadBookYErrors.h"
 #include "readbooky/ReadBookYOutbox.h"
 #include "readbooky/ReadBookYPage.h"
 #include "readbooky/ReadBookYSync.h"
@@ -57,7 +60,7 @@ void ReadBookYOtaActivity::onEnter() {
 void ReadBookYOtaActivity::onExit() { Activity::onExit(); }
 
 void ReadBookYOtaActivity::startCheckFlow() {
-  if (WiFi.status() == WL_CONNECTED) {
+  if (ReadBookYClient::isWifiReady()) {
     runUpdateCheck();
     return;
   }
@@ -66,7 +69,7 @@ void ReadBookYOtaActivity::startCheckFlow() {
                          [this](const ActivityResult& res) {
                            const bool connected = !res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
                                                   std::get<WifiResult>(res.data).connected;
-                           if (!connected && WiFi.status() != WL_CONNECTED) {
+                           if (!connected && !ReadBookYClient::isWifiReady()) {
                              finish();
                              return;
                            }
@@ -75,6 +78,9 @@ void ReadBookYOtaActivity::startCheckFlow() {
 }
 
 void ReadBookYOtaActivity::runUpdateCheck() {
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
   {
     RenderLock lock(*this);
     state_ = State::Checking;
@@ -165,19 +171,22 @@ void ReadBookYOtaActivity::handleInstallRequested() {
 }
 
 void ReadBookYOtaActivity::runSyncThenInstall() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ReadBookYClient::isWifiReady()) {
     WiFi.mode(WIFI_STA);
     startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, /*allowAutoConnect=*/true),
                            [this](const ActivityResult& res) {
                              const bool connected = !res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
                                                     std::get<WifiResult>(res.data).connected;
-                             if (!connected && WiFi.status() != WL_CONNECTED) {
+                             if (!connected && !ReadBookYClient::isWifiReady()) {
                                showUpdateAvailablePrompt();
                                return;
                              }
                              runSyncThenInstall();
                            });
     return;
+  }
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
   }
 
   {
@@ -194,8 +203,10 @@ void ReadBookYOtaActivity::runSyncThenInstall() {
       RenderLock lock(*this);
       state_ = State::ConfirmUnsynced;
     }
-    std::string msg = "Sync did not finish: " + (syncErr.empty() ? std::string("error") : syncErr) +
-                      "\nYour data on SD stays intact. Install anyway?";
+    const ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
+    const std::string detail = diagErr.hasError() ? formatCompactErrorSummary(diagErr)
+                                                  : (syncErr.empty() ? std::string("error") : syncErr);
+    std::string msg = "Sync did not finish: " + detail + "\nYour data on SD stays intact. Install anyway?";
     const char* opts[] = {"Install Anyway", "Cancel"};
     popup_.showMessage("Sync Warning", msg.c_str(), opts, 2, 1, [this](const int idx) {
       if (idx == 0) {
@@ -212,7 +223,7 @@ void ReadBookYOtaActivity::runSyncThenInstall() {
 }
 
 void ReadBookYOtaActivity::ensureWifiAndInstall() {
-  if (WiFi.status() == WL_CONNECTED) {
+  if (ReadBookYClient::isWifiReady()) {
     executeInstall();
     return;
   }
@@ -221,7 +232,7 @@ void ReadBookYOtaActivity::ensureWifiAndInstall() {
                          [this](const ActivityResult& res) {
                            const bool connected = !res.isCancelled && std::holds_alternative<WifiResult>(res.data) &&
                                                   std::get<WifiResult>(res.data).connected;
-                           if (!connected && WiFi.status() != WL_CONNECTED) {
+                           if (!connected && !ReadBookYClient::isWifiReady()) {
                              showUpdateAvailablePrompt();
                              return;
                            }
@@ -230,6 +241,9 @@ void ReadBookYOtaActivity::ensureWifiAndInstall() {
 }
 
 void ReadBookYOtaActivity::executeInstall() {
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
   {
     RenderLock lock(*this);
     state_ = State::Installing;

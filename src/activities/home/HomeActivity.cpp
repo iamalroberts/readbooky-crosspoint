@@ -25,9 +25,13 @@
 #include "RecentBooksStore.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#ifdef ENABLE_READBOOKY
+#include "readbooky/ReadBookYAuth.h"
+#include "readbooky/ReadBookYNotifications.h"
+#endif
 
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = 5;  // File Browser, Library, Games, File transfer, Settings
   if (!recentBooks.empty()) {
     count += recentBooks.size();
   }
@@ -342,6 +346,9 @@ void HomeActivity::loop() {
         onReadBookYOpen();
         break;
 #endif
+      case HomeMenuItem::GAMES:
+        onGamesOpen();
+        break;
       case HomeMenuItem::FILE_TRANSFER:
         onFileTransferOpen();
         break;
@@ -497,6 +504,9 @@ void HomeActivity::render(RenderLock&&) {
     const auto drawGrid = [&] {
       renderer.clearScreen();
       coverGridUi->setSelection(selectorIndex);
+#ifdef ENABLE_READBOOKY
+      coverGridUi->setReadBookYUnreadCount(READBOOKY_AUTH.isSignedIn() ? READBOOKY_NOTIFS.totalUnreadCount() : 0);
+#endif
       UITheme::getInstance().drawCoverGridHome(*coverGridUi);
       // Front Left/Right walk the tabs, so their hints read Left/Right; the
       // side page buttons (unhinted) walk the covers.
@@ -558,14 +568,23 @@ void HomeActivity::render(RenderLock&&) {
                           std::bind(&HomeActivity::storeCoverBuffer, this));
 
   // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
+  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), "Games", tr(STR_FILE_TRANSFER),
                                         tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
+  std::vector<UIIcon> menuIcons = {Folder, Library, Blocks, Transfer, Settings};
+#ifdef ENABLE_READBOOKY
+  std::string readbookyLabel;
+#endif
 
   if (slotItem() != HomeMenuItem::NONE) {
 #ifdef ENABLE_READBOOKY
     if (slotItem() == HomeMenuItem::READBOOKY) {
-      menuItems.insert(menuItems.begin() + 2, tr(STR_READBOOKY));
+      const size_t unread = READBOOKY_AUTH.isSignedIn() ? READBOOKY_NOTIFS.totalUnreadCount() : 0;
+      if (unread > 0) {
+        readbookyLabel = std::string(tr(STR_READBOOKY)) + " (" + std::to_string(unread) + ")";
+        menuItems.insert(menuItems.begin() + 2, readbookyLabel.c_str());
+      } else {
+        menuItems.insert(menuItems.begin() + 2, tr(STR_READBOOKY));
+      }
       menuIcons.insert(menuIcons.begin() + 2, Book);
     } else
 #endif
@@ -622,3 +641,5 @@ void HomeActivity::onPluginsOpen() { activityManager.goToPlugins(); }
 #ifdef ENABLE_READBOOKY
 void HomeActivity::onReadBookYOpen() { activityManager.goToReadBookY(); }
 #endif
+
+void HomeActivity::onGamesOpen() { activityManager.goToGames(); }

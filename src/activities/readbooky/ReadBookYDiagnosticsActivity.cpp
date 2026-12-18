@@ -23,6 +23,7 @@
 #include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYConfig.h"
 #include "readbooky/ReadBookYLog.h"
+#include "readbooky/ReadBookYNotifications.h"
 #include "readbooky/ReadBookYOutbox.h"
 #include "readbooky/ReadBookYPage.h"
 #include "util/Timezones.h"
@@ -247,6 +248,27 @@ void ReadBookYDiagnosticsActivity::refreshSnapshot() {
     summaryLines_.push_back(syncLine);
   } else {
     summaryLines_.push_back("Last sync: Never");
+  }
+
+  // 6b. Notifications status & last notification sync
+  {
+    const size_t notifUnread = READBOOKY_NOTIFS.totalUnreadCount();
+    const size_t notifPending = READBOOKY_NOTIFS.pendingReadOpCount();
+    std::string nLine = "Notifs: " + std::to_string(notifUnread) + " unread";
+    if (notifPending > 0) nLine += " (" + std::to_string(notifPending) + " read queued)";
+    if (st.lastNotifSyncSec > 0 || st.lastNotifSyncUptimeMs > 0) {
+      if (st.lastNotifSyncOk) {
+        nLine += " | OK";
+        if (trustedSec > 0 && st.lastNotifSyncSec > 0) {
+          nLine += " (" + formatRelativeAge(trustedSec, st.lastNotifSyncSec) + " ago)";
+        }
+      } else {
+        nLine += " | FAIL";
+        if (!st.lastNotifErrorCode.empty()) nLine += " " + st.lastNotifErrorCode;
+        if (!st.lastNotifRequestId.empty()) nLine += " " + st.lastNotifRequestId;
+      }
+    }
+    summaryLines_.push_back(nLine);
   }
 
   // 7. Pending queue & oldest pending age

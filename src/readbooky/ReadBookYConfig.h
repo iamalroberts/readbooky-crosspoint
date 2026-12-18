@@ -58,6 +58,9 @@ inline constexpr const char* OTA_DIR = "/.readbooky/ota";
 inline constexpr const char* OTA_STATE_PATH = "/.readbooky/ota/state.json";
 inline constexpr const char* OTA_STAGE_BIN_PATH = "/.readbooky/ota/firmware.bin";
 inline constexpr const char* LOGS_DIR = "/.readbooky/logs";
+inline constexpr const char* NOTIFICATIONS_DIR = "/.readbooky/notifications";
+inline constexpr const char* NOTIFICATIONS_ITEMS_PATH = "/.readbooky/notifications/items.json";
+inline constexpr const char* NOTIFICATIONS_STATE_PATH = "/.readbooky/notifications/state.json";
 inline constexpr const char* DIAG_STATUS_PATH = "/.readbooky/diagnostics.json";
 inline constexpr const char* EPUB_DOWNLOAD_DIR = "/Books/ReadBookY";
 inline constexpr const char* DICTIONARY_DIR = "/dictionaries";
@@ -104,5 +107,9 @@ inline constexpr uint32_t ID_TOKEN_REFRESH_MARGIN_SEC = 120U;
 inline constexpr size_t MAX_OUTBOX_BATCH_OPS = 25U;
 inline constexpr size_t MAX_OUTBOX_LINES = 500U;
 inline constexpr size_t MAX_PAGE_HISTORY_ITEMS = 40U;
+inline constexpr size_t MAX_NOTIF_READ_HISTORY = 100U;
+inline constexpr size_t MAX_NOTIF_CACHE_ITEMS = 150U;
+inline constexpr size_t MAX_NOTIF_PENDING_READ_OPS = 100U;
+inline constexpr size_t MAX_NOTIF_FILE_BYTES = 96U * 1024U;
 
 }  // namespace readbooky

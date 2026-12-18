@@ -124,6 +124,20 @@ const ErrorDescriptor kDescriptors[] = {
      "Your question is saved on this device and will send automatically once connected.", true, true},
     {ErrorCode::OtaApiFailed, "RBY-OTA-601", ErrorCategory::Ota, "Update check failed", "Could not check for updates",
      "Could not reach the ReadBooky firmware update service.", true, true},
+
+    // Notifications
+    {ErrorCode::NotifFetchFailed, "RBY-NOTIF-701", ErrorCategory::Notifications, "Notifications unavailable",
+     "Could not load notifications",
+     "Your books and notes synced, but notifications could not be refreshed right now.", true, true},
+    {ErrorCode::NotifReadSyncFailed, "RBY-NOTIF-702", ErrorCategory::Notifications, "Read state sync failed",
+     "Could not sync read status",
+     "Your notification read state is saved on this device and will sync later.", true, true},
+    {ErrorCode::NotifParseFailed, "RBY-NOTIF-703", ErrorCategory::Notifications, "Invalid notifications data",
+     "Unexpected notifications response",
+     "The notifications response could not be read. Your local books and notes are safe.", true, true},
+    {ErrorCode::NotifCacheCorrupt, "RBY-NOTIF-704", ErrorCategory::Notifications, "Notification cache reset",
+     "Notification cache repaired",
+     "A corrupted local notifications file was reset. Sync again to reload activity.", true, true},
 };
 
 bool iequalsPrefix(const std::string& s, const size_t pos, const char* prefix) {
@@ -183,6 +197,8 @@ const char* categoryName(const ErrorCategory cat) {
       return "PAGE";
     case ErrorCategory::Ota:
       return "OTA";
+    case ErrorCategory::Notifications:
+      return "NOTIF";
     case ErrorCategory::None:
     default:
       return "NONE";
@@ -269,6 +285,7 @@ ErrorCode classifyHttpStatus(const int statusCode, const ErrorCategory context) 
   if (context == ErrorCategory::Download) return ErrorCode::DownloadFailed;
   if (context == ErrorCategory::Page) return ErrorCode::PageApiFailed;
   if (context == ErrorCategory::Ota) return ErrorCode::OtaApiFailed;
+  if (context == ErrorCategory::Notifications) return ErrorCode::NotifFetchFailed;
   if (context == ErrorCategory::Sync) return ErrorCode::SyncFailed;
   return ErrorCode::TransportError;
 }

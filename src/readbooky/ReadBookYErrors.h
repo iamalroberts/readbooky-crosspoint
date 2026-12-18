@@ -18,6 +18,7 @@ enum class ErrorCategory : uint8_t {
   Download,
   Page,
   Ota,
+  Notifications,
 };
 
 enum class NetStage : uint8_t {
@@ -100,6 +101,12 @@ enum class ErrorCode : uint16_t {
   // Page & OTA (RBY-PAGE-5xx / RBY-OTA-6xx)
   PageApiFailed = 501,
   OtaApiFailed = 601,
+
+  // Notifications (RBY-NOTIF-7xx)
+  NotifFetchFailed = 701,
+  NotifReadSyncFailed = 702,
+  NotifParseFailed = 703,
+  NotifCacheCorrupt = 704,
 };
 
 struct ErrorDescriptor {

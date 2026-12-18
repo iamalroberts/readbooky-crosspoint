@@ -10,9 +10,11 @@
 
 #include "MappedInputManager.h"
 #include "UITheme.h"
+#include "fontIds.h"
 #include "icons/blocks.h"
 #include "icons/book.h"
 #include "icons/folder.h"
+#include "icons/games.h"
 #include "icons/library.h"
 #include "icons/settings2.h"
 #include "icons/transfer.h"
@@ -283,9 +285,10 @@ void CoverGridHomeUi::drawGrid(UiScreen& screen) {
 }
 
 void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
-  static constexpr const uint8_t* ICONS[] = {FolderIcon, LibraryIcon, BlocksIcon, TransferIcon, Settings2Icon};
+  static constexpr const uint8_t* ICONS[] = {FolderIcon, LibraryIcon, BlocksIcon, GamesIcon, TransferIcon,
+                                             Settings2Icon};
   int count = 0;
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 6; ++i) {
     if (i == 2 && slotTab == SlotTab::NONE) continue;
     auto& tab = tabItems[count];
     tab.value = books->size() + count;
@@ -312,6 +315,28 @@ void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
                                 ? BookIcon
                                 : ICONS[icon];
     self.renderer.drawIcon(bitmap, iconRect.x, iconRect.y, iconRect.width);
+#ifdef ENABLE_READBOOKY
+    if (icon == 2 && self.slotTab == SlotTab::READBOOKY && self.readbookyUnreadCount > 0) {
+      // E-ink-safe high-contrast monochrome badge (black pill with white border & inverted digits)
+      char badgeBuf[8];
+      if (self.readbookyUnreadCount > 9) {
+        snprintf(badgeBuf, sizeof(badgeBuf), "9+");
+      } else {
+        snprintf(badgeBuf, sizeof(badgeBuf), "%u", static_cast<unsigned>(self.readbookyUnreadCount));
+      }
+      const int tw = self.renderer.getTextWidth(SMALL_FONT_ID, badgeBuf, EpdFontFamily::BOLD);
+      const int th = self.renderer.getLineHeight(SMALL_FONT_ID);
+      const int bw = std::max(18, tw + 8);
+      const int bh = std::max(18, th + 2);
+      const int bx = iconRect.x + iconRect.width - bw / 2 - 2;
+      const int by = std::max(0, static_cast<int>(iconRect.y) - 4);
+      self.renderer.fillRoundedRect(bx - 1, by - 1, bw + 2, bh + 2, bh / 2 + 1, Color::White);
+      self.renderer.fillRoundedRect(bx, by, bw, bh, bh / 2, Color::Black);
+      const int tx = bx + (bw - tw) / 2;
+      const int ty = by + (bh - th) / 2;
+      self.renderer.drawText(SMALL_FONT_ID, tx, ty, badgeBuf, false, EpdFontFamily::BOLD);
+    }
+#endif
     return true;
   };
   // No pill fill; the underline marks the selected tab.

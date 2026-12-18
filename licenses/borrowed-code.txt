@@ -340,3 +340,143 @@ Source: https://github.com/nodeca/pako/blob/1.0.11/lib/zlib/deflate.js
 // 2. Altered source versions must be plainly marked as such, and must not be
 //   misrepresented as being the original software.
 // 3. This notice may not be removed or altered from any source distribution.
+
+========================================================================
+CrossPlay offline game engines (Minesweeper, Sudoku, Wordle, Picross core,
+Connect Four, Checkers, Solitaire, Chess)
+Source: https://github.com/ma-r-s/crossplay/tree/ca367cb886ab1faad432d973d81d8580a68ac5be
+========================================================================
+
+MIT License
+
+Copyright (c) 2025 CrossPoint Reader organization
+Copyright (c) 2026 Mario Ruiz (CrossPlay)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Modifications: Ported freestanding game engines into src/games/ for ReadBookY
+X4 Pro firmware, adapted JSON save serialization under /.crosspoint/games/,
+excluded CrossPlay's non-redistributable PicrossPuzzles.h (replaced with 30
+original MIT puzzles in src/games/PicrossBank.h), and built dedicated
+ReadBookY e-ink activities under src/activities/games/ with zero networking.
+
+========================================================================
+CrossNext offline game engines (2048 and Othello)
+Source: https://github.com/manuelx900/CrossNext/tree/395b54d1194f9f5583f974a632e5b89174c9aaf0
+========================================================================
+
+MIT License
+
+Copyright (c) 2025 CrossPoint Reader organization
+Copyright (c) 2026 Mario Ruiz (CrossPlay)
+Copyright (c) 2026 CrossNext contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Modifications: Adapted Game2048Core and Othello rules/AI into freestanding
+C++17 modules (src/games/Game2048Core.* and src/games/OthelloCore.*) with
+atomic JSON saves under /.crosspoint/games/.
+
+========================================================================
+2048 game mechanics inspiration (Gabriele Cirulli)
+Source: https://github.com/gabrielecirulli/2048
+========================================================================
+
+The MIT License (MIT)
+
+Copyright (c) 2014 Gabriele Cirulli
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+========================================================================
+Maurizio Monge "celtic" chess piece artwork
+Source: https://github.com/maurimo/chess-art (via ma-r-s/crossplay ca367cb8)
+========================================================================
+
+MIT License
+
+Copyright (c) Maurizio Monge
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Used as pre-rasterized 1-bit monochrome bitmaps in src/games/ChessPieces.h.
+
+========================================================================
+SCOWL / English Speller Database (en_US 2026.02.25) 5-letter word lists
+Source: https://wordlist.aspell.net / https://github.com/en-wl/wordlist
+        (via manuelx900/CrossNext commit 395b54d1)
+========================================================================
+
+Copyright 2000-2026 by Kevin Atkinson.
+
+Permission to use, copy, modify, distribute, and sell any part of SCOWLv2, or
+word lists created from it, is hereby granted without fee, provided that the
+above copyright notice appears in all copies and that both the above copyright
+notice and this notice appear in supporting documentation.
+
+Used as the compact compiled 5-letter fallback Wordle dictionary in
+src/games/WordleWords.h.

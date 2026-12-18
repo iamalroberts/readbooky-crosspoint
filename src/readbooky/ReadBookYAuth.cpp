@@ -27,6 +27,7 @@
 #include "ReadBookYDiagnostics.h"
 #include "ReadBookYJsonAlloc.h"
 #include "ReadBookYLog.h"
+#include "ReadBookYNotifications.h"
 #include "ReadBookYStorage.h"
 
 namespace readbooky {
@@ -750,6 +751,7 @@ void ReadBookYAuth::signOut(const bool clearCaches) {
   }
 
   if (clearCaches) {
+    READBOOKY_NOTIFS.clearCache();
     ReadBookYStorage::clearUserCaches();
   }
   LOG_INF("RBYAUTH", "Signed out of ReadBookY and cleared session tokens");

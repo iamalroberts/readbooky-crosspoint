@@ -280,6 +280,7 @@ void ReadBookYSync::begin() {
   READBOOKY_AUTH.begin();
   READBOOKY_OUTBOX.begin();
   READBOOKY_PAGE.begin();
+  READBOOKY_NOTIFS.begin();
   READBOOKY_LOG.begin();
   READBOOKY_DIAG.begin();
   READBOOKY_DIAG.recordBoot();
@@ -1675,8 +1676,9 @@ bool ReadBookYSync::syncJourneyNow(const std::string& journeyId, const std::stri
   return true;
 }
 
-bool ReadBookYSync::syncAllNow(std::string& errorOut) {
+bool ReadBookYSync::syncAllNow(std::string& errorOut, NotificationSyncSummary* notifSummaryOut) {
   errorOut.clear();
+  if (notifSummaryOut) *notifSummaryOut = {};
   if (!READBOOKY_AUTH.isSignedIn()) {
     ReadBookYError e = makeError(ErrorCode::AuthNotSignedIn, NetStage::AuthRefresh);
     {
@@ -1727,6 +1729,16 @@ bool ReadBookYSync::syncAllNow(std::string& errorOut) {
       allOk = false;
       if (errorOut.empty()) errorOut = libErr;
     }
+  }
+
+  // Fetch & reconcile explicit notifications AFTER core social/library sync.
+  // Notification failure is strictly isolated: it MUST NEVER cause core social sync to fail
+  // or drop any local outbox changes!
+  NotificationSyncSummary notifSummary;
+  std::string notifErr;
+  READBOOKY_NOTIFS.syncNotificationsNow(notifSummary, notifErr);
+  if (notifSummaryOut) {
+    *notifSummaryOut = notifSummary;
   }
 
   // Piggyback passive 24-hour OTA check ONLY while Wi-Fi is already connected.
@@ -1833,6 +1845,9 @@ void ReadBookYSync::backgroundSyncTask(void* param) {
         edId = c.editionId;
       }
       self.syncJourneyNow(arg->priorityJourneyId, bId, edId, /*mirrorClippings=*/false, err);
+      NotificationSyncSummary notifSummary;
+      std::string notifErr;
+      READBOOKY_NOTIFS.syncNotificationsNow(notifSummary, notifErr);
     } else {
       self.syncAllNow(err);
     }
@@ -1871,7 +1886,10 @@ void ReadBookYSync::triggerBackgroundSync(const std::string& priorityJourneyId) 
 void ReadBookYSync::prepareForSleep() {
   if (!SETTINGS.readbookySyncOnSleep) return;
   if (!READBOOKY_AUTH.isSignedIn() || !ReadBookYClient::isWifiReady()) return;
-  if (READBOOKY_OUTBOX.pendingCount() == 0 && READBOOKY_PAGE.totalQueuedOfflineCount() == 0) return;
+  if (READBOOKY_OUTBOX.pendingCount() == 0 && READBOOKY_PAGE.totalQueuedOfflineCount() == 0 &&
+      READBOOKY_NOTIFS.pendingReadOpCount() == 0) {
+    return;
+  }
   if (HalMemory::getInternalHeap().freeBytes < MIN_SYNC_FREE_HEAP) return;
 
   LOG_INF("RBYSYNC", "Running bounded pre-sleep ReadBookY flush");

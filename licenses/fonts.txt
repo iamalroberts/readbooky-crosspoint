@@ -653,6 +653,19 @@ CrossPoint selects the SIL Open Font License 1.1 option.
 Full terms: see the shared OFL 1.1 section at the end of this file.
 
 ========================================================================
+Noto Sans Symbols 2 (Card suit bitmaps in src/games/CardSuits.h)
+Source: https://github.com/notofonts/symbols (via ma-r-s/crossplay ca367cb8)
+========================================================================
+
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/symbols)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+Full terms: see the shared OFL 1.1 section at the end of this file.
+
+========================================================================
 Shared OFL 1.1 terms
 ========================================================================
 

@@ -32,6 +32,13 @@ struct DiagnosticStatus {
   uint32_t lastSyncRejected = 0;
   uint32_t lastSyncDownloaded = 0;
 
+  int64_t lastNotifSyncSec = 0;
+  uint64_t lastNotifSyncUptimeMs = 0;
+  bool lastNotifSyncOk = false;
+  int lastNotifSyncHttp = 0;
+  std::string lastNotifRequestId;
+  std::string lastNotifErrorCode;
+
   ReadBookYError lastError;
 };
 
@@ -147,6 +154,8 @@ class ReadBookYDiagnostics {
   void recordSyncResult(bool ok, const std::string& requestId, uint32_t durationMs, uint32_t uploaded,
                         uint32_t accepted, uint32_t rejected, uint32_t downloaded, bool resetRequired,
                         const ReadBookYError& err);
+  void recordNotificationSyncResult(bool ok, const std::string& requestId, int httpStatus, uint32_t elapsedMs,
+                                    size_t returnedCount, size_t unreadCount, const ReadBookYError& err);
   void recordError(const char* event, const ReadBookYError& err, const std::string& extraResult = "");
   void clearLastError();
 

@@ -14,6 +14,7 @@
 #include "ReadBookYDiagnosticsActivity.h"
 #include "ReadBookYLibraryActivity.h"
 #include "ReadBookYLoginActivity.h"
+#include "ReadBookYNotificationsActivity.h"
 #include "ReadBookYOtaActivity.h"
 #include "ReadBookYPageHistoryActivity.h"
 #include "ReadBookYSettingsActivity.h"
@@ -23,6 +24,7 @@
 #include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYDiagnostics.h"
 #include "readbooky/ReadBookYErrors.h"
+#include "readbooky/ReadBookYNotifications.h"
 #include "readbooky/ReadBookYOta.h"
 #include "readbooky/ReadBookYOutbox.h"
 #include "readbooky/ReadBookYPage.h"
@@ -89,10 +91,26 @@ void ReadBookYHomeActivity::rebuildRows() {
       char pctBuf[24];
       snprintf(pctBuf, sizeof(pctBuf), "%.0f%%", continueBook_.progress.progressPercent);
       std::string sub = continueBook_.author.empty() ? continueBook_.journeyName : continueBook_.author;
+      const size_t bookUnread = READBOOKY_NOTIFS.unreadCountForJourney(continueBook_.journeyId);
+      if (bookUnread > 0) {
+        if (!sub.empty()) sub += " - ";
+        sub += std::to_string(bookUnread) + " new";
+      }
       if (READBOOKY_PAGE.hasUnreadForJourney(continueBook_.journeyId)) {
         sub += " - Page found an answer";
       }
       rows_.push_back({RowKind::ContinueReading, "Continue: " + continueBook_.title, sub, pctBuf});
+    }
+
+    {
+      const size_t totalUnread = READBOOKY_NOTIFS.totalUnreadCount();
+      std::string actLabel = totalUnread > 0 ? ("* Activity (" + std::to_string(totalUnread) + ")") : "Activity";
+      std::string actSub =
+          totalUnread > 0
+              ? (std::to_string(totalUnread) + " unread notification" + (totalUnread == 1 ? "" : "s"))
+              : "Recent comments and replies";
+      std::string actVal = totalUnread > 0 ? (std::to_string(totalUnread) + " NEW") : "";
+      rows_.push_back({RowKind::Activity, actLabel, actSub, actVal});
     }
 
     rows_.push_back({RowKind::Library, "ReadBooky Library", "Browse and download books", ""});
@@ -166,8 +184,32 @@ void ReadBookYHomeActivity::runSyncNow() {
     GUI.drawPopup(renderer, "Syncing ReadBooky...");
   }
   std::string err;
-  const bool ok = READBOOKY_SYNC.syncAllNow(err);
-  if (!ok) {
+  NotificationSyncSummary notifSummary;
+  const bool ok = READBOOKY_SYNC.syncAllNow(err, &notifSummary);
+  if (ok) {
+    const std::string msg = formatSyncCompleteBody(notifSummary, true, READBOOKY_OUTBOX.pendingCount());
+    if (notifSummary.notificationsUnavailable) {
+      const char* opts[] = {"Diagnostics", "OK"};
+      popup_.showMessage("SYNC COMPLETE", msg.c_str(), opts, 2, 1, [this](const int idx) {
+        if (idx == 0) {
+          startActivityForResult(std::make_unique<ReadBookYDiagnosticsActivity>(
+                                     renderer, mappedInput, ReadBookYDiagnosticsActivity::LaunchMode::Overview),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+        }
+      });
+    } else if (notifSummary.newNotifications > 0 || notifSummary.totalUnread > 0) {
+      const char* opts[] = {"View Activity", "OK"};
+      popup_.showMessage("SYNC COMPLETE", msg.c_str(), opts, 2, 0, [this](const int idx) {
+        if (idx == 0) {
+          startActivityForResult(std::make_unique<ReadBookYNotificationsActivity>(renderer, mappedInput),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+        }
+      });
+    } else {
+      const char* opts[] = {"OK"};
+      popup_.showMessage("SYNC COMPLETE", msg.c_str(), opts, 1, 0, [](int) {});
+    }
+  } else {
     ReadBookYError diagErr = READBOOKY_SYNC.lastDiagError();
     if (!diagErr.hasError()) {
       diagErr = makeError(ErrorCode::SyncFailed, NetStage::None, "/device/v1/sync", "", 0, 0, err);
@@ -214,6 +256,10 @@ void ReadBookYHomeActivity::activateIndex(const int index) {
       if (hasContinueBook_ && !continueBook_.localPath.empty()) {
         activityManager.goToReader(continueBook_.localPath);
       }
+      break;
+    case RowKind::Activity:
+      startActivityForResult(std::make_unique<ReadBookYNotificationsActivity>(renderer, mappedInput),
+                             [this](const ActivityResult&) { requestUpdate(); });
       break;
     case RowKind::Library:
       startActivityForResult(std::make_unique<ReadBookYLibraryActivity>(renderer, mappedInput),

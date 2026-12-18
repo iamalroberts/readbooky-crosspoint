@@ -169,16 +169,16 @@ class ReadBookyDiagnosticsIntegrationTests(unittest.TestCase):
         self.assertIn("formatConnectionTestReportDocument", diag_act)
         self.assertIn("releaseSdFontCaches()", diag_act)
 
-    def test_release_version_is_1_0_7_and_dev_env_preserved(self):
+    def test_release_version_is_1_2_0_and_dev_env_preserved(self):
         ini = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
         rel_block = re.search(r"\[env:x4pro-readbooky-release\](.*?)(?=\n\[|\Z)", ini, re.DOTALL)
         self.assertIsNotNone(rel_block)
-        self.assertIn('READBOOKY_FIRMWARE_VERSION=\\"1.0.7\\"', rel_block.group(1))
-        self.assertIn("READBOOKY_FIRMWARE_VERSION_CODE=10007", rel_block.group(1))
+        self.assertIn('READBOOKY_FIRMWARE_VERSION=\\"1.2.0\\"', rel_block.group(1))
+        self.assertIn("READBOOKY_FIRMWARE_VERSION_CODE=10200", rel_block.group(1))
 
         dev_block = re.search(r"\[env:x4pro\](.*?)(?=\n\[|\Z)", ini, re.DOTALL)
         self.assertIsNotNone(dev_block)
-        self.assertNotIn("10007", dev_block.group(1))
+        self.assertNotIn("10200", dev_block.group(1))
 
 
 if __name__ == "__main__":

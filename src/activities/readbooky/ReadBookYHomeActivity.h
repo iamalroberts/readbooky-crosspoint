@@ -25,7 +25,16 @@ class ReadBookYHomeActivity final : public UiListActivity {
   const char* headerTitle() const override;
 
  private:
-  enum class RowKind : uint8_t { UpdateAvailable, SignIn, ContinueReading, Library, SyncNow, PageHistory, Settings };
+  enum class RowKind : uint8_t {
+    UpdateAvailable,
+    SignIn,
+    ContinueReading,
+    Activity,
+    Library,
+    SyncNow,
+    PageHistory,
+    Settings
+  };
   struct RowEntry {
     RowKind kind;
     std::string label;

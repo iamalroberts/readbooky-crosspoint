@@ -32,6 +32,9 @@ class CoverGridHomeUi final : public UiAppHost {
   void begin(const std::vector<RecentBook>& books, SlotTab slotTab, bool hasContinueReading);
   void refreshCoverPaths();
   void setSelection(int selection) { selected = selection; }
+#ifdef ENABLE_READBOOKY
+  void setReadBookYUnreadCount(size_t count) { readbookyUnreadCount = count; }
+#endif
   int selectedAction(const MappedInputManager& input);
   // Exact generation height, shared by every slot and recorded during draw.
   // Thumbs must be generated at the drawn size: rescaling a dithered 1-bit
@@ -64,11 +67,14 @@ class CoverGridHomeUi final : public UiAppHost {
   int progress = -1;
   SlotTab slotTab = SlotTab::NONE;
   bool hasContinueReading = false;
+#ifdef ENABLE_READBOOKY
+  size_t readbookyUnreadCount = 0;
+#endif
   char progressText[12]{};
   // Component styles and interaction tables stay off the render task's stack.
   freeink::ui::BookCardProps card;
   freeink::ui::CoverGridProps grid;
   freeink::ui::Rect gridBounds{};
   freeink::ui::TabBarProps tabs;
-  std::array<freeink::ui::TabItem, 5> tabItems;
+  std::array<freeink::ui::TabItem, 6> tabItems;
 };

@@ -44,8 +44,8 @@ The `scripts/` directory contains CrossPoint's changes to those dependencies.
 | stb_truetype | MIT or its public-domain alternative. |
 | ESP-IDF | Apache-2.0 and separate terms for some components. |
 | GCC runtime libraries | Their source grants include the GCC Runtime Library Exception. |
-| Copied utilities, browser code, and Unicode data | `borrowed-code.txt`. |
-| Built-in fonts and SD card fonts | `fonts.txt`. |
+| Copied utilities, browser code, offline games, SCOWL word lists, chess art, and Unicode data | `borrowed-code.txt`. |
+| Built-in fonts, card suit glyphs, and SD card fonts | `fonts.txt`. |
 | Hyphenation data | `hyphenation.txt`. |
 | Lucide and Feather icons | `freeink-sdk/libs/assets/Icons/lucide/LICENSE`. |
 

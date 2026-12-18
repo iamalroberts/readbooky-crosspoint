@@ -344,6 +344,8 @@ bool EpubReaderActivity::loadBook() {
   isReadBookYBook_ = readbooky::ReadBookYStorage::loadSidecar(epub->getPath(), readbookySidecar_);
   readbookyNavReason_ = "sequential";
   if (isReadBookYBook_) {
+    // Apply one-shot notification passage jump without advancing trusted reading progress.
+    applyPendingReadBookYOpenJump();
     readbooky::ReadBookYBookCache cache;
     if (readbooky::ReadBookYStorage::loadBookCache(readbookySidecar_.journeyId, cache)) {
       readbooky::ReadBookYAnchors::mirrorToCrossPointClippings(cache);
@@ -3803,6 +3805,47 @@ void EpubReaderActivity::openReadBookYHighlightActions(const int clippingIndex) 
         }
       });
   requestUpdate();
+}
+
+namespace {
+struct PendingReadBookYOpenJump {
+  bool active = false;
+  std::string bookPath;
+  int spineIndex = -1;
+  bool hasVisibleOffset = false;
+  uint32_t visibleOffset = 0;
+};
+PendingReadBookYOpenJump g_pendingReadBookYJump;
+}  // namespace
+
+void EpubReaderActivity::setPendingReadBookYJump(const std::string& bookPath, const int spineIndex,
+                                                 const bool hasVisibleOffset, const uint32_t visibleOffset) {
+  g_pendingReadBookYJump.active = !bookPath.empty() && spineIndex >= 0;
+  g_pendingReadBookYJump.bookPath = bookPath;
+  g_pendingReadBookYJump.spineIndex = spineIndex;
+  g_pendingReadBookYJump.hasVisibleOffset = hasVisibleOffset;
+  g_pendingReadBookYJump.visibleOffset = visibleOffset;
+}
+
+void EpubReaderActivity::applyPendingReadBookYOpenJump() {
+  if (!g_pendingReadBookYJump.active || !epub) return;
+  if (g_pendingReadBookYJump.bookPath != epub->getPath()) return;
+  const int targetSpine = g_pendingReadBookYJump.spineIndex;
+  const bool hasOffset = g_pendingReadBookYJump.hasVisibleOffset;
+  const uint32_t offset = g_pendingReadBookYJump.visibleOffset;
+  g_pendingReadBookYJump = {};
+
+  if (targetSpine >= 0 && targetSpine < epub->getSpineItemsCount()) {
+    currentSpineIndex = targetSpine;
+    nextPageNumber = 0;
+    cachedVisibleTextOffset.reset();
+    if (hasOffset) {
+      pendingOffsetJump = offset;
+    } else {
+      pendingOffsetJump.reset();
+    }
+    readbookyNavReason_ = "jump";
+  }
 }
 
 void EpubReaderActivity::openReadBookYNotebook() {

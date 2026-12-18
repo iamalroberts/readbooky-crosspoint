@@ -10,6 +10,7 @@
 #include "ReadBookYDiagnostics.h"
 #include "ReadBookYErrors.h"
 #include "ReadBookYModels.h"
+#include "ReadBookYNotifications.h"
 
 namespace readbooky {
 
@@ -65,7 +66,7 @@ class ReadBookYSync {
   // Two-way delta sync (pushes pending WAL ops + pulls remote changes or full snapshot on resetRequired)
   bool syncJourneyNow(const std::string& journeyId, const std::string& bookId, const std::string& editionId,
                       bool mirrorClippings, std::string& errorOut, SyncTestReport* metricsOut = nullptr);
-  bool syncAllNow(std::string& errorOut);
+  bool syncAllNow(std::string& errorOut, NotificationSyncSummary* notifSummaryOut = nullptr);
 
   // Manual diagnostic Sync Test (preserves outbox on failure, captures per-stage metrics & requestId)
   bool runSyncTest(SyncTestReport& outReport,

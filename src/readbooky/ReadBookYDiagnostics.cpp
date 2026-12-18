@@ -424,6 +424,13 @@ void ReadBookYDiagnostics::loadFromDiskLocked() {
   status_.lastSyncRejected = doc["lastSyncRejected"] | 0U;
   status_.lastSyncDownloaded = doc["lastSyncDownloaded"] | 0U;
 
+  status_.lastNotifSyncSec = doc["lastNotifSyncSec"] | 0LL;
+  status_.lastNotifSyncUptimeMs = doc["lastNotifSyncUptimeMs"] | 0ULL;
+  status_.lastNotifSyncOk = doc["lastNotifSyncOk"] | false;
+  status_.lastNotifSyncHttp = doc["lastNotifSyncHttp"] | 0;
+  status_.lastNotifRequestId = doc["lastNotifRequestId"] | "";
+  status_.lastNotifErrorCode = doc["lastNotifErrorCode"] | "";
+
   JsonObjectConst eObj = doc["lastError"].as<JsonObjectConst>();
   if (!eObj.isNull()) {
     const std::string codeStr = eObj["code"] | "";
@@ -463,6 +470,13 @@ void ReadBookYDiagnostics::saveToDiskLocked() const {
   doc["lastSyncAccepted"] = status_.lastSyncAccepted;
   doc["lastSyncRejected"] = status_.lastSyncRejected;
   doc["lastSyncDownloaded"] = status_.lastSyncDownloaded;
+
+  doc["lastNotifSyncSec"] = status_.lastNotifSyncSec;
+  doc["lastNotifSyncUptimeMs"] = status_.lastNotifSyncUptimeMs;
+  doc["lastNotifSyncOk"] = status_.lastNotifSyncOk;
+  doc["lastNotifSyncHttp"] = status_.lastNotifSyncHttp;
+  doc["lastNotifRequestId"] = status_.lastNotifRequestId;
+  doc["lastNotifErrorCode"] = status_.lastNotifErrorCode;
 
   if (status_.lastError.hasError()) {
     JsonObject eObj = doc["lastError"].to<JsonObject>();
@@ -561,6 +575,39 @@ void ReadBookYDiagnostics::recordSyncResult(const bool ok, const std::string& re
     READBOOKY_LOG.logError("SYNC_PARTIAL_REJECT", err, summary);
   } else if (err.hasError()) {
     READBOOKY_LOG.logError("SYNC_FAIL", err, summary);
+  }
+}
+
+void ReadBookYDiagnostics::recordNotificationSyncResult(const bool ok, const std::string& requestId,
+                                                        const int httpStatus, const uint32_t elapsedMs,
+                                                        const size_t returnedCount, const size_t unreadCount,
+                                                        const ReadBookYError& err) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!loaded_) {
+      loadFromDiskLocked();
+      loaded_ = true;
+    }
+    status_.lastNotifSyncSec = ReadBookYLog::currentTrustedTimeSec();
+    status_.lastNotifSyncUptimeMs = ReadBookYLog::currentUptimeMs();
+    status_.lastNotifSyncOk = ok;
+    status_.lastNotifSyncHttp = httpStatus;
+    status_.lastNotifRequestId = isValidRequestId(requestId) ? requestId : "";
+    status_.lastNotifErrorCode = ok ? "" : err.codeStr;
+    if (!ok && err.hasError()) {
+      status_.lastError = err;
+    }
+    saveToDiskLocked();
+  }
+
+  // Strictly metadata-only logging (NEVER log notification body/preview/comment text).
+  const std::string meta =
+      "returned=" + std::to_string(returnedCount) + ",unread=" + std::to_string(unreadCount);
+  if (ok) {
+    READBOOKY_LOG.log(LogSeverity::Info, "NOTIF", "NOTIF_SYNC_OK", requestId, "/device/v1/notifications", meta,
+                      elapsedMs, httpStatus);
+  } else if (err.hasError()) {
+    READBOOKY_LOG.logError("NOTIF_SYNC_FAIL", err, meta);
   }
 }
 

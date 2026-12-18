@@ -27,6 +27,7 @@ enum class HomeMenuItem {
 #ifdef ENABLE_READBOOKY
   READBOOKY,
 #endif
+  GAMES,
   FILE_TRANSFER,
   SETTINGS_MENU
 };
@@ -107,6 +108,7 @@ class ActivityManager {
 #ifdef ENABLE_READBOOKY
   void goToReadBookY();
 #endif
+  void goToGames();
   void goToReader(std::string path, bool allowFastInitialRefresh = false);
   void goToSleep(bool fromTimeout = false);
   void goToBoot();

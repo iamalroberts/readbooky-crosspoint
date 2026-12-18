@@ -19,6 +19,7 @@
 #include "readbooky/ReadBookYAuth.h"
 #include "readbooky/ReadBookYClient.h"
 #include "readbooky/ReadBookYErrors.h"
+#include "readbooky/ReadBookYNotifications.h"
 #include "readbooky/ReadBookYStorage.h"
 #include "readbooky/ReadBookYSync.h"
 
@@ -72,7 +73,12 @@ void ReadBookYLibraryActivity::rebuildRowItems() {
   for (size_t i = 0; i < books_.size(); ++i) {
     const auto& b = books_[i];
     const size_t r = i + 1;
-    rowLabels_[r] = b.title.empty() ? "Untitled Book" : b.title;
+    std::string label = b.title.empty() ? "Untitled Book" : b.title;
+    const size_t bookUnread = READBOOKY_NOTIFS.unreadCountForJourney(b.journeyId);
+    if (bookUnread > 0) {
+      label += " (" + std::to_string(bookUnread) + ")";
+    }
+    rowLabels_[r] = std::move(label);
 
     std::string sub = b.author;
     if (!b.journeyName.empty() && b.journeyName != b.title) {

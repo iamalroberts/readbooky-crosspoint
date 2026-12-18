@@ -260,6 +260,7 @@ class EpubReaderActivity final : public ReaderActivity {
   void openReadBookYAskPage(const std::string& selectedText, uint32_t startOffset);
   void openReadBookYPageHistory();
   void runReadBookYSyncInReader();
+  void applyPendingReadBookYOpenJump();
 #endif
 
   bool loadBook() override;
@@ -293,4 +294,11 @@ class EpubReaderActivity final : public ReaderActivity {
 
   ScreenshotInfo getScreenshotInfo() const override;
   CrossPointPosition getCurrentPosition() const;
+
+#ifdef ENABLE_READBOOKY
+  // Sets a one-shot non-sequential passage jump consumed on the next open of `bookPath`
+  // (used by Activity notifications without advancing trusted sequential reading progress).
+  static void setPendingReadBookYJump(const std::string& bookPath, int spineIndex, bool hasVisibleOffset,
+                                      uint32_t visibleOffset);
+#endif
 };

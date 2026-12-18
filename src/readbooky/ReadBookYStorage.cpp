@@ -82,6 +82,7 @@ bool ReadBookYStorage::ensureDirectories() {
   ok &= Storage.ensureDirectoryExists(PAGE_CACHE_DIR);
   ok &= Storage.ensureDirectoryExists(OTA_DIR);
   ok &= Storage.ensureDirectoryExists(LOGS_DIR);
+  ok &= Storage.ensureDirectoryExists(NOTIFICATIONS_DIR);
   ok &= Storage.ensureDirectoryExists("/Books");
   ok &= Storage.ensureDirectoryExists(EPUB_DOWNLOAD_DIR);
   return ok;
@@ -610,6 +611,7 @@ void ReadBookYStorage::clearUserCaches() {
   Storage.removeDir(OUTBOX_DIR);
   Storage.removeDir(BOOKS_CACHE_DIR);
   Storage.removeDir(PAGE_CACHE_DIR);
+  Storage.removeDir(NOTIFICATIONS_DIR);
 }
 
 }  // namespace readbooky

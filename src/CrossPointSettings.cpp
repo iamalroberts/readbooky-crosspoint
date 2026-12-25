@@ -126,6 +126,7 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["readbookySyncOnSleep"] = readbookySyncOnSleep;
   doc["readbookyOtaChannel"] = readbookyOtaChannel;
   doc["readbookyOtaAutoCheck"] = readbookyOtaAutoCheck;
+  doc["readbookyProgressDisplay"] = readbookyProgressDisplay;
 #endif
 }
 
@@ -326,6 +327,11 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   }
   if (doc["readbookyOtaAutoCheck"].is<uint8_t>()) {
     readbookyOtaAutoCheck = doc["readbookyOtaAutoCheck"].as<uint8_t>() ? 1 : 0;
+  }
+  if (doc["readbookyProgressDisplay"].is<uint8_t>()) {
+    readbookyProgressDisplay = doc["readbookyProgressDisplay"].as<uint8_t>() == READBOOKY_PROGRESS_PERCENT
+                                   ? READBOOKY_PROGRESS_PERCENT
+                                   : READBOOKY_PROGRESS_PAGES;
   }
 #endif
 

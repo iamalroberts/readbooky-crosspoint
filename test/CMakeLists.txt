@@ -99,6 +99,7 @@ add_subdirectory(protected_paths)
 add_subdirectory(readbooky_notebook)
 add_subdirectory(readbooky_diagnostics)
 add_subdirectory(readbooky_notifications)
+add_subdirectory(readbooky_book_pages)
 add_subdirectory(games)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -124,4 +125,5 @@ add_test(NAME recursive_dictionary COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT
 add_test(NAME readbooky_notebook COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_readbooky_notebook.py)
 add_test(NAME readbooky_diagnostics COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_readbooky_diagnostics.py)
 add_test(NAME readbooky_notifications COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_readbooky_notifications.py)
+add_test(NAME readbooky_book_pages COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_readbooky_book_pages.py)
 add_test(NAME games COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_games.py)

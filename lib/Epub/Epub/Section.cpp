@@ -951,6 +951,8 @@ std::string Section::getTextFromSectionFile() {
   return fullText;
 }
 
+uint8_t Section::sectionFileVersion() { return SECTION_FILE_VERSION; }
+
 std::optional<uint16_t> Section::getCachedPageCount() const {
   HalFile f;
   if (!Storage.openFileForRead("SCT", filePath, f)) {
@@ -972,6 +974,64 @@ std::optional<uint16_t> Section::getCachedPageCount() const {
   }
 
   f.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t));
+  uint16_t count;
+  serialization::readPod(f, count);
+  return count;
+}
+
+std::optional<uint16_t> Section::getCachedPageCount(const ReaderRenderSpec& spec) const {
+  HalFile f;
+  if (!Storage.openFileForRead("SCT", filePath, f)) {
+    return std::nullopt;
+  }
+
+  const uint32_t fileSize = f.size();
+  if (fileSize < HEADER_SIZE) {
+    return std::nullopt;
+  }
+
+  uint8_t version;
+  serialization::readPod(f, version);
+  if (version != SECTION_FILE_VERSION) {
+    return std::nullopt;
+  }
+
+  int fileFontId;
+  uint16_t fileViewportWidth, fileViewportHeight;
+  float fileLineCompression;
+  bool fileExtraParagraphSpacing;
+  uint8_t fileParagraphIndentSpaces;
+  uint8_t fileParagraphAlignment;
+  bool fileHyphenationEnabled;
+  bool fileEmbeddedStyle;
+  uint8_t fileImageRendering;
+  bool fileFocusReadingEnabled;
+  int8_t fileCharacterSpacing;
+  uint8_t fileWordSpacingPercent;
+  serialization::readPod(f, fileFontId);
+  serialization::readPod(f, fileLineCompression);
+  serialization::readPod(f, fileExtraParagraphSpacing);
+  serialization::readPod(f, fileParagraphIndentSpaces);
+  serialization::readPod(f, fileParagraphAlignment);
+  serialization::readPod(f, fileViewportWidth);
+  serialization::readPod(f, fileViewportHeight);
+  serialization::readPod(f, fileHyphenationEnabled);
+  serialization::readPod(f, fileEmbeddedStyle);
+  serialization::readPod(f, fileImageRendering);
+  serialization::readPod(f, fileFocusReadingEnabled);
+  serialization::readPod(f, fileCharacterSpacing);
+  serialization::readPod(f, fileWordSpacingPercent);
+
+  if (spec.fontId != fileFontId || spec.lineCompression != fileLineCompression ||
+      spec.extraParagraphSpacing != fileExtraParagraphSpacing ||
+      spec.paragraphIndentSpaces != fileParagraphIndentSpaces || spec.paragraphAlignment != fileParagraphAlignment ||
+      spec.viewportWidth != fileViewportWidth || spec.viewportHeight != fileViewportHeight ||
+      spec.hyphenationEnabled != fileHyphenationEnabled || spec.embeddedStyle != fileEmbeddedStyle ||
+      spec.imageRendering != fileImageRendering || spec.focusReadingEnabled != fileFocusReadingEnabled ||
+      spec.characterSpacing != fileCharacterSpacing || spec.wordSpacingPercent != fileWordSpacingPercent) {
+    return std::nullopt;
+  }
+
   uint16_t count;
   serialization::readPod(f, count);
   return count;

@@ -20,6 +20,7 @@
 #include "ReaderToolbarUi.h"
 #include "components/OptionPopup.h"
 #ifdef ENABLE_READBOOKY
+#include "readbooky/ReadBookYBookPages.h"
 #include "readbooky/ReadBookYModels.h"
 #endif
 
@@ -255,6 +256,21 @@ class EpubReaderActivity final : public ReaderActivity {
   readbooky::ReadBookYSidecar readbookySidecar_;
   std::string readbookyNavReason_ = "sequential";
   OptionPopup readbookyPopup_;
+  // Display-only whole-book visual pagination map (derived from Section caches, never synced).
+  readbooky::BookPageMap readbookyBookPages_;
+  std::unique_ptr<Section> readbookyBgPageSection_;
+  int readbookyBgPageSpine_ = -1;
+  int readbookyBgPageFailedSpine_ = -1;
+  int readbookyBgPagesSinceSave_ = 0;
+  static constexpr size_t READBOOKY_BG_PAGE_MIN_FREE_HEAP = 64 * 1024;
+  static constexpr size_t READBOOKY_BG_PAGE_MIN_MAX_ALLOC = 24 * 1024;
+  static constexpr unsigned long READBOOKY_BG_PAGE_DEBOUNCE_MS = 600;
+  void syncReadBookYBookPageMap(const ReaderRenderSpec& spec);
+  void recordCurrentSpineInBookPageMap();
+  void saveReadBookYBookPageMap() const;
+  void abandonReadBookYBgPagination();
+  bool idleReadBookYBookPaginationTick();
+  readbooky::BookPagePosition currentReadBookYBookPagePosition() const;
   void openReadBookYHighlightActions(int clippingIndex);
   void openReadBookYNotebook();
   void openReadBookYAskPage(const std::string& selectedText, uint32_t startOffset);

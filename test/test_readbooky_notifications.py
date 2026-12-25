@@ -85,8 +85,8 @@ class ReadBookyNotificationsIntegrationTests(unittest.TestCase):
         dev_match = re.search(r"\[env:x4pro\](.*?)(?=\n\[env:|\Z)", ini, re.S)
         self.assertIsNotNone(rel_match)
         self.assertIsNotNone(dev_match)
-        self.assertIn('-DREADBOOKY_FIRMWARE_VERSION=\\"1.2.0\\"', rel_match.group(1))
-        self.assertIn("-DREADBOOKY_FIRMWARE_VERSION_CODE=10200", rel_match.group(1))
+        self.assertIn('-DREADBOOKY_FIRMWARE_VERSION=\\"1.3.0\\"', rel_match.group(1))
+        self.assertIn("-DREADBOOKY_FIRMWARE_VERSION_CODE=10300", rel_match.group(1))
         self.assertIn('-DREADBOOKY_FIRMWARE_VERSION=\\"1.0.0-dev\\"', dev_match.group(1))
         self.assertIn("-DREADBOOKY_FIRMWARE_VERSION_CODE=0", dev_match.group(1))
 

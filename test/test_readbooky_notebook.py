@@ -97,16 +97,16 @@ class ReadBookyNotebookIntegrationTests(unittest.TestCase):
         self.assertIn("if (filter == NotebookFilter::Mine)", nb_cpp)
         self.assertIn("entry.myPreviewComment", nb_cpp)
 
-    def test_release_version_is_1_2_0_and_dev_env_preserved(self):
+    def test_release_version_is_1_3_0_and_dev_env_preserved(self):
         ini = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
         rel_match = re.search(r"\[env:x4pro-readbooky-release\](.*?)(?:\n\[env:|\Z)", ini, re.DOTALL)
         self.assertIsNotNone(rel_match)
-        self.assertIn('-DREADBOOKY_FIRMWARE_VERSION=\\"1.2.0\\"', rel_match.group(1))
-        self.assertIn("-DREADBOOKY_FIRMWARE_VERSION_CODE=10200", rel_match.group(1))
+        self.assertIn('-DREADBOOKY_FIRMWARE_VERSION=\\"1.3.0\\"', rel_match.group(1))
+        self.assertIn("-DREADBOOKY_FIRMWARE_VERSION_CODE=10300", rel_match.group(1))
 
         dev_match = re.search(r"\[env:x4pro\](.*?)(?:\n\[env:|\Z)", ini, re.DOTALL)
         self.assertIsNotNone(dev_match)
-        self.assertNotIn("READBOOKY_FIRMWARE_VERSION_CODE=10200", dev_match.group(1))
+        self.assertNotIn("READBOOKY_FIRMWARE_VERSION_CODE=10300", dev_match.group(1))
 
 
 if __name__ == "__main__":

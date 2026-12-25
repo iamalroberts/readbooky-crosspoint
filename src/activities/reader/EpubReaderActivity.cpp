@@ -250,6 +250,9 @@ EpubReaderActivity::~EpubReaderActivity() {
 
   if (footnoteDepth > 0 && epub) saveLinkStack();
 
+#ifdef ENABLE_READBOOKY
+  abandonReadBookYBgPagination();
+#endif
   section.reset();
   CLIPPINGS.unload();
   if (pendingReadFolderMove && epub) {
@@ -491,9 +494,14 @@ bool EpubReaderActivity::backgroundBuildTick() {
     requestUpdate();
     return true;
   }
-  if (section->isBuildComplete() && applyDeferredReposition()) {
-    requestUpdate();
-    return true;
+  if (section->isBuildComplete()) {
+#ifdef ENABLE_READBOOKY
+    recordCurrentSpineInBookPageMap();
+#endif
+    if (applyDeferredReposition()) {
+      requestUpdate();
+      return true;
+    }
   }
   return false;
 }
@@ -1182,6 +1190,9 @@ void EpubReaderActivity::loop() {
     // Nothing to act on in this frame: build more of the chapter or prewarm ahead.
     if (!backgroundBuildTick()) {
       idlePrewarmTick();
+#ifdef ENABLE_READBOOKY
+      idleReadBookYBookPaginationTick();
+#endif
     }
     return;
   }
@@ -1399,6 +1410,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
                              [this](const ActivityResult&) {
                                {
                                  RenderLock lock;
+#ifdef ENABLE_READBOOKY
+                                 abandonReadBookYBgPagination();
+#endif
                                  if (section) {
                                    rememberCurrentContentOffset();
                                    cachedSpineIndex = currentSpineIndex;
@@ -1455,6 +1469,10 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
     case EpubReaderMenuActivity::MenuAction::DELETE_CACHE: {
       {
         RenderLock lock;
+#ifdef ENABLE_READBOOKY
+        abandonReadBookYBgPagination();
+        readbookyBookPages_.clear();
+#endif
         if (epub && section) {
           uint16_t backupSpine = currentSpineIndex;
           uint16_t backupPage = section->currentPage;
@@ -1578,6 +1596,9 @@ bool EpubReaderActivity::launchKOReaderSync() {
     discardOverlayPage();
     ImageBlock::releaseRenderCache();
     ImageBlock::setExtractor(nullptr, nullptr);
+#ifdef ENABLE_READBOOKY
+    abandonReadBookYBgPagination();
+#endif
     section.reset();
     if (auto* fcm = renderer.getFontCacheManager()) {
       fcm->releaseSdFontCaches();
@@ -1611,6 +1632,9 @@ void EpubReaderActivity::applyOrientation(const uint8_t orientation) {
   }
 
   RenderLock lock(*this);
+#ifdef ENABLE_READBOOKY
+  abandonReadBookYBgPagination();
+#endif
   if (section) {
     rememberCurrentContentOffset();
     cachedSpineIndex = currentSpineIndex;
@@ -1895,7 +1919,16 @@ void EpubReaderActivity::renderBook() {
 
   const ReaderRenderSpec renderSpec = SETTINGS.readerRenderSpec(viewportWidth, viewportHeight);
 
+#ifdef ENABLE_READBOOKY
+  if (isReadBookYBook_) {
+    syncReadBookYBookPageMap(renderSpec);
+  }
+#endif
+
   if (!section) {
+#ifdef ENABLE_READBOOKY
+    abandonReadBookYBgPagination();
+#endif
     idlePrewarmOffset = 0;
     const auto filepath = epub->getSpineItem(currentSpineIndex).href;
     LOG_DBG("ERS", "Loading file: %s, index: %d", filepath.c_str(), currentSpineIndex);
@@ -2105,6 +2138,12 @@ void EpubReaderActivity::renderBook() {
   }
 
   applyDeferredReposition();
+
+#ifdef ENABLE_READBOOKY
+  if (isReadBookYBook_) {
+    recordCurrentSpineInBookPageMap();
+  }
+#endif
 
   renderer.clearScreen();
 
@@ -2736,13 +2775,22 @@ void EpubReaderActivity::renderStatusBar() const {
   }
 
 #ifdef ENABLE_READBOOKY
+  std::string readbookyProgressOverride;
   if (isReadBookYBook_ && READBOOKY_PAGE.hasUnreadForJourney(readbookySidecar_.journeyId)) {
     title = tr(STR_READBOOKY_PAGE_ANSWER_READY);
   }
-#endif
-
+  if (isReadBookYBook_ && (sb.showBookProgressPercent || sb.showChapterPageCount)) {
+    const auto mode = readbooky::normalizeProgressDisplaySetting(SETTINGS.readbookyProgressDisplay);
+    const auto pos = currentReadBookYBookPagePosition();
+    readbookyProgressOverride = readbooky::formatBookProgressText(pos, bookProgress, mode, /*verbose=*/false);
+  }
+  GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,
+                    section ? section->isBuilding() : false,
+                    readbookyProgressOverride.empty() ? nullptr : readbookyProgressOverride.c_str());
+#else
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,
                     section ? section->isBuilding() : false);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2984,8 +3032,17 @@ void EpubReaderActivity::renderOverlay() {
     const float chapterProgress =
         pageCount > 0 ? static_cast<float>(section->currentPage + 1) / static_cast<float>(pageCount) : 0.0f;
     const float bookProgress = epub->calculateProgress(currentSpineIndex, chapterProgress);
-    pageInfo = std::to_string(section->currentPage + 1) + "/" + std::to_string(pageCount) + "   " +
-               std::to_string(clampPercent(static_cast<int>(bookProgress * 100.0f + 0.5f))) + "%";
+#ifdef ENABLE_READBOOKY
+    if (isReadBookYBook_) {
+      const auto mode = readbooky::normalizeProgressDisplaySetting(SETTINGS.readbookyProgressDisplay);
+      const auto pos = currentReadBookYBookPagePosition();
+      pageInfo = readbooky::formatBookProgressText(pos, bookProgress * 100.0f, mode, /*verbose=*/true);
+    } else
+#endif
+    {
+      pageInfo = std::to_string(section->currentPage + 1) + "/" + std::to_string(pageCount) + "   " +
+                 std::to_string(clampPercent(static_cast<int>(bookProgress * 100.0f + 0.5f))) + "%";
+    }
     model.chapterTitle = chapterTitle.c_str();
     model.pageInfo = pageInfo.c_str();
     model.progressPermille = static_cast<int>(bookProgress * 1000.0f + 0.5f);
@@ -3334,6 +3391,9 @@ void EpubReaderActivity::paintOverlayPopup() {
 void EpubReaderActivity::applyReaderTextSettings() {
   {
     RenderLock lock;
+#ifdef ENABLE_READBOOKY
+    abandonReadBookYBgPagination();
+#endif
     if (section) {
       rememberCurrentContentOffset();
       cachedSpineIndex = currentSpineIndex;
@@ -3956,5 +4016,222 @@ void EpubReaderActivity::runReadBookYSyncInReader() {
         });
   }
   requestUpdate();
+}
+
+void EpubReaderActivity::abandonReadBookYBgPagination() {
+  if (readbookyBgPageSection_) {
+    readbookyBgPageSection_->abandonBuild();
+    readbookyBgPageSection_.reset();
+  }
+  readbookyBgPageSpine_ = -1;
+}
+
+void EpubReaderActivity::saveReadBookYBookPageMap() const {
+  if (!isReadBookYBook_ || !epub || !readbookyBookPages_.valid()) return;
+  const std::vector<uint8_t> bytes = readbookyBookPages_.serialize();
+  if (bytes.empty()) return;
+
+  const std::string path = epub->getCachePath() + "/rby_page_counts.bin";
+  const std::string tmpPath = path + ".tmp";
+  HalFile f;
+  if (!Storage.openFileForWrite("ERS", tmpPath, f)) {
+    return;
+  }
+  const size_t written = f.write(bytes.data(), bytes.size());
+  f.close();
+  if (written != bytes.size()) {
+    Storage.remove(tmpPath.c_str());
+    return;
+  }
+  if (Storage.exists(path.c_str())) {
+    Storage.remove(path.c_str());
+  }
+  Storage.rename(tmpPath.c_str(), path.c_str());
+}
+
+void EpubReaderActivity::syncReadBookYBookPageMap(const ReaderRenderSpec& spec) {
+  if (!isReadBookYBook_ || !epub) return;
+  const int spineCount = epub->getSpineItemsCount();
+  if (spineCount <= 0) {
+    readbookyBookPages_.clear();
+    return;
+  }
+
+  const uint32_t sig = readbooky::computeBookPageLayoutSignature(spec, Section::sectionFileVersion(), spineCount);
+  if (readbookyBookPages_.layoutSignature() == sig && readbookyBookPages_.spineCount() == spineCount) {
+    return;
+  }
+
+  abandonReadBookYBgPagination();
+  readbookyBgPageFailedSpine_ = -1;
+  readbookyBgPagesSinceSave_ = 0;
+  readbookyBookPages_.reset(sig, spineCount);
+
+  // 1. Load previously derived local page-count cache if it matches this exact layout signature.
+  const std::string cacheFile = epub->getCachePath() + "/rby_page_counts.bin";
+  HalFile f;
+  if (Storage.openFileForRead("ERS", cacheFile, f)) {
+    const size_t sz = f.size();
+    if (sz >= 16 && sz <= 32768) {
+      std::vector<uint8_t> buf(sz);
+      if (f.read(buf.data(), sz) == static_cast<int>(sz)) {
+        readbookyBookPages_.deserialize(buf.data(), buf.size(), sig, spineCount);
+      }
+    }
+    f.close();
+  }
+
+  // 2. Harvest exact page counts from any finalized section .bin caches already on SD for this layout.
+  bool updated = false;
+  for (int i = 0; i < spineCount; ++i) {
+    if (readbookyBookPages_.spinePageCount(i) >= 0) continue;
+    Section probe(epub, i, renderer);
+    if (const auto count = probe.getCachedPageCount(spec)) {
+      if (readbookyBookPages_.setSpinePageCount(i, static_cast<int>(*count))) {
+        updated = true;
+      }
+    }
+  }
+  if (updated && readbookyBookPages_.isComplete()) {
+    saveReadBookYBookPageMap();
+  }
+}
+
+void EpubReaderActivity::recordCurrentSpineInBookPageMap() {
+  if (!isReadBookYBook_ || !epub || !section || !readbookyBookPages_.valid()) return;
+  if (section->isBuilding() || section->isPartial()) return;
+  const bool wasComplete = readbookyBookPages_.isComplete();
+  const bool changed = readbookyBookPages_.setSpinePageCount(currentSpineIndex, static_cast<int>(section->pageCount));
+  if (changed && (!wasComplete || readbookyBookPages_.isComplete())) {
+    saveReadBookYBookPageMap();
+  }
+}
+
+readbooky::BookPagePosition EpubReaderActivity::currentReadBookYBookPagePosition() const {
+  if (!isReadBookYBook_ || !readbookyBookPages_.valid()) {
+    return {};
+  }
+  const int pageZeroBased = section ? section->currentPage : nextPageNumber;
+  const int secPages = section ? static_cast<int>(section->pageCount) : cachedChapterTotalPageCount;
+  const bool secFinalized = section && !section->isBuilding() && !section->isPartial();
+  return readbookyBookPages_.computePosition(currentSpineIndex, pageZeroBased, secPages, secFinalized);
+}
+
+bool EpubReaderActivity::idleReadBookYBookPaginationTick() {
+  if (!isReadBookYBook_ || !epub || !readbookyBookPages_.valid()) return false;
+  if (readbooky::normalizeProgressDisplaySetting(SETTINGS.readbookyProgressDisplay) !=
+      readbooky::ProgressDisplayMode::Pages) {
+    abandonReadBookYBgPagination();
+    return false;
+  }
+  if (readbookyBookPages_.isComplete()) {
+    abandonReadBookYBgPagination();
+    return false;
+  }
+
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock() || overlay != Overlay::None || !section || section->isBuilding() ||
+      bleturner::holdsHeap() || lastRenderCompleteMs == 0) {
+    return false;
+  }
+  if (millis() - lastRenderCompleteMs < READBOOKY_BG_PAGE_DEBOUNCE_MS) {
+    return false;
+  }
+  if (buildViewportWidth == 0 || buildViewportHeight == 0) {
+    return false;
+  }
+
+  float nx = 0.0f;
+  float ny = 0.0f;
+  if (buttonContactClosed() || anyButtonPressed() || pendingManualTurn != 0 ||
+      (gpio.hasTouch() && gpio.isTouchHeldAt(nx, ny))) {
+    return false;
+  }
+  if (ESP.getFreeHeap() < READBOOKY_BG_PAGE_MIN_FREE_HEAP ||
+      ESP.getMaxAllocHeap() < READBOOKY_BG_PAGE_MIN_MAX_ALLOC) {
+    return false;
+  }
+
+  const ReaderRenderSpec spec = SETTINGS.readerRenderSpec(buildViewportWidth, buildViewportHeight);
+  const uint32_t expectedSig =
+      readbooky::computeBookPageLayoutSignature(spec, Section::sectionFileVersion(), epub->getSpineItemsCount());
+  if (expectedSig != readbookyBookPages_.layoutSignature()) {
+    syncReadBookYBookPageMap(spec);
+    return false;
+  }
+
+  if (!readbookyBgPageSection_) {
+    const int targetSpine = readbookyBookPages_.nextMissingSpine(currentSpineIndex);
+    if (targetSpine < 0 || targetSpine == currentSpineIndex || targetSpine == readbookyBgPageFailedSpine_) {
+      return false;
+    }
+
+    auto sec = makeUniqueNoThrow<Section>(epub, targetSpine, renderer);
+    if (!sec) {
+      readbookyBgPageFailedSpine_ = targetSpine;
+      return false;
+    }
+    if (const auto cachedCount = sec->getCachedPageCount(spec)) {
+      const bool hadPrefix = readbookyBookPages_.isPrefixKnown(currentSpineIndex);
+      const bool wasComplete = readbookyBookPages_.isComplete();
+      readbookyBookPages_.setSpinePageCount(targetSpine, static_cast<int>(*cachedCount));
+      ++readbookyBgPagesSinceSave_;
+      if (readbookyBookPages_.isComplete() || readbookyBgPagesSinceSave_ >= 8) {
+        saveReadBookYBookPageMap();
+        readbookyBgPagesSinceSave_ = 0;
+      }
+      if ((!hadPrefix && readbookyBookPages_.isPrefixKnown(currentSpineIndex)) ||
+          (!wasComplete && readbookyBookPages_.isComplete())) {
+        requestUpdate();
+      }
+      return true;
+    }
+
+    const uint32_t loansBefore = renderer.frameBufferLoanCount();
+    if (!sec->startBuild(spec)) {
+      readbookyBgPageFailedSpine_ = targetSpine;
+      return false;
+    }
+    if (renderer.frameBufferLoanCount() != loansBefore) {
+      pageBufferStale = true;
+      requestUpdate();
+    }
+    readbookyBgPageSection_ = std::move(sec);
+    readbookyBgPageSpine_ = targetSpine;
+    return true;
+  }
+
+  const uint32_t loansBefore = renderer.frameBufferLoanCount();
+  const bool ok = readbookyBgPageSection_->buildSomeMore(BACKGROUND_BUILD_PAGES_PER_TICK, &buttonContactClosed);
+  if (renderer.frameBufferLoanCount() != loansBefore) {
+    pageBufferStale = true;
+    requestUpdate();
+  }
+  if (!ok) {
+    readbookyBgPageFailedSpine_ = readbookyBgPageSpine_;
+    abandonReadBookYBgPagination();
+    return false;
+  }
+
+  if (readbookyBgPageSection_->isBuildComplete()) {
+    const int completedSpine = readbookyBgPageSpine_;
+    const int pages = static_cast<int>(readbookyBgPageSection_->pageCount);
+    readbookyBgPageSection_.reset();
+    readbookyBgPageSpine_ = -1;
+
+    const bool hadPrefix = readbookyBookPages_.isPrefixKnown(currentSpineIndex);
+    const bool wasComplete = readbookyBookPages_.isComplete();
+    readbookyBookPages_.setSpinePageCount(completedSpine, pages);
+    ++readbookyBgPagesSinceSave_;
+    if (readbookyBookPages_.isComplete() || readbookyBgPagesSinceSave_ >= 8) {
+      saveReadBookYBookPageMap();
+      readbookyBgPagesSinceSave_ = 0;
+    }
+    if ((!hadPrefix && readbookyBookPages_.isPrefixKnown(currentSpineIndex)) ||
+        (!wasComplete && readbookyBookPages_.isComplete())) {
+      requestUpdate();
+    }
+  }
+  return true;
 }
 #endif

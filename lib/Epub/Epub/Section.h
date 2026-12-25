@@ -147,6 +147,11 @@ class Section {
 
   // Get the page count from the section cache file without fully loading it.
   std::optional<uint16_t> getCachedPageCount() const;
+  // Same as getCachedPageCount(), but validates that the finalized .bin header
+  // matches every field of `spec` so stale layout caches are ignored (non-destructive).
+  std::optional<uint16_t> getCachedPageCount(const ReaderRenderSpec& spec) const;
+  // Current serialized Section binary format version (for derived page-count cache keying).
+  static uint8_t sectionFileVersion();
 
   // Look up the page number for a synthetic paragraph index from XPath p[N].
   std::optional<uint16_t> getPageForParagraphIndex(uint16_t pIndex) const;

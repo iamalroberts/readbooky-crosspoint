@@ -38,9 +38,10 @@ constexpr int ROW_DIAGNOSTICS = 4;
 constexpr int ROW_OUTBOX = 5;
 constexpr int ROW_REJECTED = 6;
 constexpr int ROW_SYNC_SLEEP = 7;
-constexpr int ROW_DICTIONARY = 8;
-constexpr int ROW_SIGN_OUT = 9;
-constexpr int ROW_COUNT = 10;
+constexpr int ROW_PROGRESS_DISPLAY = 8;
+constexpr int ROW_DICTIONARY = 9;
+constexpr int ROW_SIGN_OUT = 10;
+constexpr int ROW_COUNT = 11;
 
 std::string formatDictSizeMb(const uint64_t bytes) {
   char buf[24];
@@ -138,6 +139,8 @@ void ReadBookYSettingsActivity::rebuildRows() {
                            std::to_string(READBOOKY_PAGE.totalQueuedOfflineCount()) + " Page";
   rowValues_[ROW_REJECTED] = std::to_string(READBOOKY_OUTBOX.rejectedCount()) + " items";
   rowValues_[ROW_SYNC_SLEEP] = SETTINGS.readbookySyncOnSleep ? "On" : "Off";
+  rowValues_[ROW_PROGRESS_DISPLAY] =
+      SETTINGS.readbookyProgressDisplay == CrossPointSettings::READBOOKY_PROGRESS_PERCENT ? "Percent" : "Page Numbers";
   ReadBookYInstalledDictionary installedDict;
   if (READBOOKY_SYNC.loadInstalledDictionary(installedDict)) {
     const std::string label = sanitizeUiAscii(installedDict.shortName.empty() ? installedDict.folderName
@@ -154,8 +157,9 @@ void ReadBookYSettingsActivity::rebuildRows() {
   rowValues_[ROW_SIGN_OUT] = "Remove device tokens";
 
   const char* labels[ROW_COUNT] = {
-      "Account",       "Device ID",         "Software",          "Sync Now",           "Diagnostics",
-      "Pending Queue", "Failed Sync Items", "Sync Before Sleep", "Offline Dictionary", "Sign Out",
+      "Account",        "Device ID",         "Software",          "Sync Now",         "Diagnostics",
+      "Pending Queue",  "Failed Sync Items", "Sync Before Sleep", "Progress Display", "Offline Dictionary",
+      "Sign Out",
   };
   for (int i = 0; i < ROW_COUNT; ++i) {
     rowItems_[i] = {};
@@ -445,6 +449,13 @@ void ReadBookYSettingsActivity::activateIndex(const int index) {
     showRejectedOps();
   } else if (index == ROW_SYNC_SLEEP) {
     SETTINGS.readbookySyncOnSleep = SETTINGS.readbookySyncOnSleep ? 0 : 1;
+    SETTINGS.saveToFile();
+    requestUpdate();
+  } else if (index == ROW_PROGRESS_DISPLAY) {
+    SETTINGS.readbookyProgressDisplay =
+        SETTINGS.readbookyProgressDisplay == CrossPointSettings::READBOOKY_PROGRESS_PERCENT
+            ? CrossPointSettings::READBOOKY_PROGRESS_PAGES
+            : CrossPointSettings::READBOOKY_PROGRESS_PERCENT;
     SETTINGS.saveToFile();
     requestUpdate();
   } else if (index == ROW_DICTIONARY) {

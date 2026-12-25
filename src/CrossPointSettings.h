@@ -441,11 +441,19 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Quick Resume: keep current content visible with moon icon instead of showing a static sleep screen.
   uint8_t quickResumeSleepScreen = QUICK_RESUME_NEVER;
 #ifdef ENABLE_READBOOKY
+  // Display-only reading progress style for ReadBooky books (0 = Page Numbers [default], 1 = Percent).
+  enum READBOOKY_PROGRESS_DISPLAY : uint8_t {
+    READBOOKY_PROGRESS_PAGES = 0,
+    READBOOKY_PROGRESS_PERCENT = 1,
+    READBOOKY_PROGRESS_DISPLAY_COUNT
+  };
   uint8_t readbookySyncOnSleep = 1;
   // ReadBooky OTA channel: 0 = stable (default for all devices), 1 = beta (opt-in)
   uint8_t readbookyOtaChannel = 0;
   // Passive check at most once per 24h while Wi-Fi is already active (1 = enabled, 0 = off)
   uint8_t readbookyOtaAutoCheck = 1;
+  // Progress display mode for ReadBooky books (default: Page Numbers)
+  uint8_t readbookyProgressDisplay = READBOOKY_PROGRESS_PAGES;
 #endif
 
   static constexpr uint8_t MIN_SLEEP_TIMEOUT_MINUTES = 1;
